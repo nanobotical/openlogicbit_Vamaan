@@ -14,7 +14,6 @@ There are a number of other open-source logic analyzer projects, but these mostl
 
 ## Features
 * 16, 24, 32 input channels supported.
-* Run-length encoded (RLE) compression to extend the sample buffer depth.
 * Support for boards with large memories (DDR, SDRAM).
 * Up to 32 triggers supporting edge, level, value match modes.
 * Support for boards with FTDI sync FIFO mode support (FT232H, FT2232H).
@@ -57,8 +56,10 @@ Main files:
 * Channels: 8 digital inputs.
 * Default app id: `1`, defined as `OPENLOGICBIT` in `RAH-BIT/rtl/rah_var_defs.vh`.
 * Default capture depth: `262144` samples.
-* Default FPGA clock assumption: `100000000` Hz.
+* Validated FPGA clock selections: `--clock-select 25` and `--clock-select 100`.
 * Default sample rate requested by the tool: `10000000` samples/s.
+* Hardware-tested sample rates: `25000000` and `100000000` samples/s.
+* Continuous mode: ping-pong page capture with packed page readout.
 * Output format: VCD.
 * Viewer: PulseView, using `File -> Open`.
 
@@ -116,6 +117,18 @@ divider is `9`, so the actual sample rate is exactly 10 MHz.
 The requested sample rate must be positive. If the requested rate does not
 divide evenly into the FPGA clock, the tool rounds to the nearest divider and
 prints the actual rate after capture.
+
+For the common Vaaman clock assumptions, use `--clock-select`:
+
+```sh
+python3 tools/rah_olb_capture.py --clock-select 25 --sample-rate 25000000 --dry-run
+python3 tools/rah_olb_capture.py --clock-select 50 --sample-rate 50000000 --dry-run
+python3 tools/rah_olb_capture.py --clock-select 100 --sample-rate 100000000 --dry-run
+```
+
+The current Vaaman Efinity constraints clock the RAH capture app from
+`rx_pixel_clk`, which is constrained at 25 MHz. Select 50 MHz or 100 MHz only
+when the FPGA design actually routes that selected clock to the capture app.
 
 Common examples:
 
@@ -176,19 +189,52 @@ The service must be `active (running)`. If it is core-dumping or restarting,
 fix `rah.service` first. The capture tool cannot communicate with the FPGA
 while the service is failing.
 
+### Load The Bitstream
+
+Load the RAH/OpenLogicBit bitstream with your normal Vaaman FPGA programming
+flow, then restart `rah.service` before capturing:
+
+```sh
+sudo vaaman-ctl -i /path/to/openlogicbit_rah.hex
+sudo systemctl restart rah.service
+```
+
+If `bitman` is not installed on your Vaaman image, use Vicharak's documented
+Linux loader instead:
+
+```sh
+sudo vaaman-ctl -h
+sudo vaaman-ctl -i /path/to/openlogicbit_rah.hex
+```
+
+For persistent SPI flash programming, Vicharak documents `flashcp` followed by
+`read_from_flash`.
+
+Then run capture:
+
+```sh
+sudo python3 tools/rah_olb_capture.py \
+  --rah-timeout 10 \
+  --clock-select 25 \
+  --sample-rate 25000000 \
+  --samples 100000 \
+  -o /tmp/capture.vcd \
+  --verbose
+```
+
 ### Basic Capture Command
 
 From the repository root on Vaaman:
 
 ```sh
-sudo python3 tools/rah_olb_capture.py --sample-rate 10000000 --samples 0 -o capture.vcd
+sudo python3 tools/rah_olb_capture.py --clock-select 25 --sample-rate 25000000 --samples 0 -o capture.vcd
 ```
 
 This command:
 
 * talks to app id `1`;
 * requests the FPGA maximum sample depth;
-* samples at 10 MHz, assuming a 100 MHz FPGA clock;
+* samples at 25 MHz, assuming the current 25 MHz `rx_pixel_clk` capture clock;
 * waits for capture completion;
 * reads all samples through RAH;
 * writes `capture.vcd`.
@@ -200,12 +246,50 @@ Open the result in PulseView with `File -> Open`.
 Use this command when checking a board or bitstream for the first time:
 
 ```sh
-sudo python3 tools/rah_olb_capture.py --probe-rah --rah-timeout 10 --sample-rate 10000000 --samples 16 -o /tmp/capture.vcd --verbose
+sudo python3 tools/rah_olb_capture.py --rah-timeout 10 --clock-select 25 --sample-rate 25000000 --samples 16 -o /tmp/capture.vcd --verbose
 ```
 
-This first probes the built-in RAH version app at app id `0`, then captures
-only 16 samples from the OpenLogicBit app. The short capture makes it easier to
-separate service, bitstream, and readout problems.
+This captures only 16 samples from the OpenLogicBit app. The short capture
+makes it easier to separate service, bitstream, and readout problems. The
+optional `--probe-rah` check talks to app id `0`; some working images do not
+answer that probe, so do not use it as the first pass for app id `1` bring-up.
+
+### Validated Vaaman Results
+
+The following combinations were verified on Vaaman with the current RAH
+OpenLogicBit app loaded and `rah.service` active:
+
+| Mode | Command shape | Result |
+| --- | --- | --- |
+| Legacy | `--samples 1 --read-mode legacy` | Passed; reset/read path works. |
+| Legacy | `--samples 120008 --read-mode legacy` | Passed. |
+| Bulk | `--samples 128 --bulk-packets 128 --max-read-bytes 768` | Passed. |
+| Bulk | `--samples 256 --bulk-packets 256 --max-read-bytes 768` | Passed. |
+| Bulk | `--samples 1024 --bulk-packets 256 --max-read-bytes 768` | Passed. |
+| Bulk | `--samples 4096 --bulk-packets 256 --max-read-bytes 768` | Passed. |
+| Bulk | `--samples 65536 --bulk-packets 256 --max-read-bytes 768` | Passed. |
+| Bulk | `--samples 131072 --bulk-packets 256 --max-read-bytes 768` | Passed. |
+| Bulk | `--samples 0 --bulk-packets 256 --max-read-bytes 768` | Passed at full reported depth. |
+| Bulk | `--clock-select 100 --sample-rate 100000000 --samples 1024 --bulk-packets 256 --max-read-bytes 768` | Passed with 100 MHz sampling selected. |
+| Bulk | `--clock-select 100 --sample-rate 100000000 --samples 65536 --bulk-packets 256 --max-read-bytes 768` | Passed with 100 MHz host timing selected. |
+| Bulk | `--clock-select 100 --sample-rate 100000000 --samples 0 --bulk-packets 256 --max-read-bytes 768` | Passed at full reported depth with 100 MHz host timing selected. |
+| Continuous | `--clock-select 25 --sample-rate 25000000 --continuous --continuous-pages 4 --max-read-bytes 768` | Passed. |
+| Continuous | `--clock-select 100 --sample-rate 100000000 --continuous --continuous-pages 4 --max-read-bytes 768` | Passed. |
+| Bulk | `--samples 512 --bulk-packets 512 --max-read-bytes 768` | Stalled after 384 samples. |
+| Bulk | `--samples 1024 --bulk-packets 1000 --max-read-bytes 6000` | Stalled after 1000 samples. |
+
+Treat `--bulk-packets 256 --max-read-bytes 768` as the validated one-shot
+transport baseline. Large bulk bursts can stall in the RAH encoder/service
+framing path even though the capture engine itself is healthy. Continuous mode
+does not use `--bulk-packets`; it reads packed page packets and has been tested
+with 768-byte host reads at both 25 MHz and 100 MHz sample selections.
+
+Confirm board-level sample timing by feeding a known frequency into a channel
+and measuring it in the VCD.
+
+When writing multi-line shell commands, do not leave a trailing `\` on the last
+line. A final backslash asks the shell for another continuation line. If `-o`
+is omitted, the tool writes to `capture.vcd` in the current directory.
 
 ### Capture Tool Options
 
@@ -217,18 +301,63 @@ Important options in `tools/rah_olb_capture.py`:
 | `--output`, `-o` | `capture.vcd` | VCD output path. |
 | `--samples`, `-n` | `0` | Number of samples to capture. `0` means FPGA maximum. |
 | `--fpga-clock` | `100000000` | FPGA clock used to derive the sample divider. |
+| `--clock-select` | off | Preset FPGA clock selector in MHz: `25`, `50`, or `100`. Overrides `--fpga-clock`. |
 | `--sample-rate` | `10000000` | Requested capture sample rate in samples/s. |
 | `--timeout` | `10.0` | Seconds to wait for capture completion. |
 | `--rah-timeout` | `3.0` | Seconds allowed for individual RAH reads/writes. |
-| `--max-read-bytes` | `100663278` | Maximum bytes requested in one `rah_read` call. |
-| `--legacy-read` | off | Read one sample per command instead of using bulk readout. |
+| `--read-mode` | `bulk` | One-shot readout mode. `bulk` streams raw samples fastest; `legacy` reads one sample per command. |
+| `--max-read-bytes` | `768` | Maximum bytes requested in one `rah_read` call. |
+| `--bulk-packets` | `256` | Maximum sample packets requested from the FPGA in one bulk burst. Keep this at or below `256` with the current RAH encoder. |
+| `--continuous` | off | Run ping-pong continuous capture and stream completed pages to the VCD. |
+| `--continuous-pages` | `0` | Number of completed ping-pong pages to read. `0` means run until `Ctrl+C`. |
+| `--continuous-poll-interval` | `0.001` | Seconds to wait before polling again when no page is ready. |
+| `--legacy-read` | off | Compatibility alias for `--read-mode legacy`. |
+| `--bulk-read` | off | Compatibility alias for `--read-mode bulk`. |
 | `--probe-rah` | off | Probe RAH app id `0` before capture. |
 | `--drain-timeout` | `0.05` | Time spent draining stale app responses at startup. |
+| `--dry-run` | off | Print derived divider/timing and exit before opening RAH. |
 | `--verbose`, `-v` | off | Print RAH command and response details. |
 
 RAH can transfer at most `100663278` bytes in one userspace call. The capture
-tool respects that limit for reads with `--max-read-bytes`, and its write path
-splits larger writes into multiple packets if needed.
+tool defaults to bulk readout with 768-byte host reads, while the updated RAH
+encoder splits long FPGA-to-CPU streams across video frames. Use
+`--read-mode legacy` only as a fallback when debugging a board or service
+problem. The write path splits larger writes into multiple packets if needed.
+The current RAH encoder can stall on a final partial frame if a bulk burst is
+too large, so the capture tool defaults to 256 sample packets per burst and
+rejects larger `--bulk-packets` values.
+
+Continuous ping-pong mode splits BRAM into two pages. The sampler fills one
+page while the host reads the other as packed sample packets:
+
+```sh
+sudo python3 tools/rah_olb_capture.py \
+  --rah-timeout 10 \
+  --clock-select 25 \
+  --sample-rate 25000000 \
+  --continuous \
+  --continuous-pages 8 \
+  --max-read-bytes 768 \
+  -o /tmp/capture_continuous.vcd
+```
+
+For the validated 100 MHz sampling path:
+
+```sh
+sudo python3 tools/rah_olb_capture.py \
+  --rah-timeout 10 \
+  --clock-select 100 \
+  --sample-rate 100000000 \
+  --continuous \
+  --continuous-pages 4 \
+  --max-read-bytes 768 \
+  -o /tmp/olb_pingpong_100m.vcd
+```
+
+Use `--continuous-pages 0` to run until interrupted. This mode preserves the
+selected sample resolution and can run indefinitely only when the average host
+readout rate keeps up with the capture rate. If the host falls behind, the FPGA
+sets overflow and increments the dropped-page status counter.
 
 ### RAH Packet Protocol
 
@@ -242,16 +371,46 @@ byte2..5    big-endian 32-bit value
 
 Supported commands:
 
-| Command | Name | Description |
+| Code | Name | Arg byte | Value bytes | Success response | Failure response | Host use |
+| ---: | --- | --- | --- | --- | --- | --- |
+| `0x01` | `CMD_INFO` | Ignored. | Ignored. | `RESP_INFO`: byte 1 is channel count; bytes 2..5 are max depth. | None expected. | First capability check after reset. |
+| `0x10` | `CMD_SET_DIV` | Ignored. | Divider. Sample period is `(divider + 1) / fpga_clock`. | `RESP_ACK`: byte 1 echoes `0x10`; bytes 2..5 echo divider. | None expected. | Set sample rate before one-shot or continuous capture. |
+| `0x11` | `CMD_SET_COUNT` | Ignored. | Requested one-shot sample count. `0` means max depth. | `RESP_ACK`: byte 1 echoes `0x11`; bytes 2..5 echo requested count. | None expected. | One-shot setup only. Continuous mode ignores this count. |
+| `0x20` | `CMD_ARM` | Ignored. | Ignored. | `RESP_ACK`: byte 1 echoes `0x20`; bytes 2..5 are the clamped target count. | `ERR_BUSY` if capture is already active. | Start one-shot capture. |
+| `0x21` | `CMD_ABORT` | Ignored. | Ignored. | `RESP_ACK`: byte 1 echoes `0x21`; value `0`. | None expected. | Stop active capture/readout without clearing the loaded bitstream. |
+| `0x22` | `CMD_RESET` | Ignored. | Ignored. | `RESP_ACK`: byte 1 echoes `0x22`; value `0`. | None expected. | Clear app state at startup. This is the first command sent by the host tool. |
+| `0x23` | `CMD_CONT_START` | Ignored. | Ignored. | `RESP_ACK`: byte 1 echoes `0x23`; bytes 2..5 are ping-pong page depth. | `ERR_BUSY` if one-shot or page readout is active; `ERR_BAD_CMD` means the bitstream is older than the host script. | Start continuous ping-pong capture. |
+| `0x24` | `CMD_STOP` | Ignored. | Ignored. | `RESP_ACK`: byte 1 echoes `0x24`; low bits contain completed page count visible at stop time. | None expected. | Stop continuous capture and publish a partial current page if present. |
+| `0x25` | `CMD_PAUSE` | Ignored. | Ignored. | `RESP_ACK`: byte 1 echoes `0x25`; bytes 2..5 are continuous sample index. | `ERR_NO_DATA` if not in continuous mode. | Pause continuous sampling while keeping completed pages. |
+| `0x26` | `CMD_RESUME` | Ignored. | Ignored. | `RESP_ACK`: byte 1 echoes `0x26`; bytes 2..5 are continuous sample index. | `ERR_NO_DATA` if not in continuous mode. | Resume continuous sampling after pause. |
+| `0x30` | `CMD_STATUS` | Status selector. | Ignored. | `RESP_STATUS`: byte 1 is flags; bytes 2..5 are selected counter. | None expected. | Poll one-shot completion and continuous page/drop counters. |
+| `0x40` | `CMD_READ` | Ignored. | Ignored. | `RESP_SAMPLE`: bytes 1..4 are sample index; byte 5 is sample bits. | `ERR_NO_DATA` if no captured samples remain. | Legacy one-sample-at-a-time readout. |
+| `0x41` | `CMD_READ_START` | Ignored. | Burst length in sample packets. `0` means all remaining. | `RESP_ACK`: byte 1 echoes `0x41`; bytes 2..5 are accepted burst length. Followed by `RESP_SAMPLE` stream packets. | `ERR_NO_DATA` if no captured samples remain. | Bulk one-shot readout. Keep bursts at `256` packets with the current encoder. |
+| `0x43` | `CMD_READ_PAGE` | Ignored. | Ignored. | `RESP_PAGE`: byte 1 bit 0 is page id; bytes 2..5 are page sample count. Followed by `RESP_PACKED` stream packets. | `ERR_NO_DATA` if no completed page is ready; `ERR_BUSY` if another readout is active. | Continuous ping-pong page readout. |
+
+Typical one-shot command sequence:
+
+| Step | Command | Purpose |
 | ---: | --- | --- |
-| `0x01` | info | Return channel count and maximum capture depth. |
-| `0x10` | set divider | Set sample period to `(divider + 1) / fpga_clock`. |
-| `0x11` | set count | Set requested sample count. |
-| `0x20` | arm | Start capture. |
-| `0x21` | abort | Abort capture. |
-| `0x30` | status | Return flags and captured sample count. |
-| `0x40` | read | Read one captured sample packet. |
-| `0x41` | bulk read start | ACK once, then stream all remaining sample packets. |
+| 1 | `CMD_RESET` | Clear stale state from a previous run. |
+| 2 | `CMD_INFO` | Read channel count and max depth. |
+| 3 | `CMD_SET_DIV` | Program the sample divider. |
+| 4 | `CMD_SET_COUNT` | Program requested capture length. |
+| 5 | `CMD_ARM` | Start one-shot capture. |
+| 6 | `CMD_STATUS arg=0` | Poll until the active flag clears and done flag sets. |
+| 7 | `CMD_READ_START value=N` | Stream up to `N` `RESP_SAMPLE` packets per burst. |
+
+Typical continuous command sequence:
+
+| Step | Command | Purpose |
+| ---: | --- | --- |
+| 1 | `CMD_RESET` | Clear stale state from a previous run. |
+| 2 | `CMD_INFO` | Read channel count and max one-shot depth. |
+| 3 | `CMD_SET_DIV` | Program the sample divider. |
+| 4 | `CMD_CONT_START` | Start ping-pong sampling. |
+| 5 | `CMD_READ_PAGE` | Read one completed page when available. |
+| 6 | `CMD_STATUS arg=10` | Optional: check dropped-page counter. |
+| 7 | `CMD_STOP` | Stop continuous capture and publish any partial page. |
 
 Responses:
 
@@ -259,9 +418,74 @@ Responses:
 | ---: | --- | --- |
 | `0x80` | ACK | Command accepted. |
 | `0x81` | INFO | Byte 1 is channel count, bytes 2..5 are max depth. |
-| `0x82` | STATUS | Byte 1 is flags, bytes 2..5 are captured samples. |
+| `0x82` | STATUS | Byte 1 is flags, bytes 2..5 are the selected status counter. |
 | `0x7f` | ERROR | Command rejected. |
-| `0xa0` | SAMPLE | Low bits contain `logic_i[7:0]` sample value. |
+| `0xa0` | SAMPLE | Bytes 1..4 contain the sample index; byte 5 contains `logic_i[7:0]`. |
+| `0xa2` | PACKED | Byte 1 is sample count `1..4`; bytes 2..5 are sample values. |
+| `0xa3` | PAGE | Byte 1 contains page flags; bytes 2..5 contain page sample count. |
+
+Error codes:
+
+| Code | Name | Meaning |
+| ---: | --- | --- |
+| `0x01` | `ERR_BAD_CMD` | Unsupported command. If this appears for `0x23`, the flashed bitstream is older than the host script. |
+| `0x02` | `ERR_BUSY` | Command cannot run because capture or readout is active. |
+| `0x03` | `ERR_NO_DATA` | Requested data is not available. |
+
+`RESP_STATUS` flag byte:
+
+| Bit | Name | Meaning when set |
+| ---: | --- | --- |
+| 7 | `data_queue_empty` | No host command is waiting in the app receive FIFO. |
+| 6 | `wr_fifo_full` | App transmit FIFO is full. |
+| 5 | `stream_valid` | A stream packet is queued for transmit. |
+| 4 | `ctrl_valid` | A control response is queued for transmit. |
+| 3 | `readout_active` | One-shot bulk or continuous page readout is active. |
+| 2 | `overflow` | Continuous mode dropped or stalled because the host fell behind. |
+| 1 | `capture_done` | One-shot capture has completed. |
+| 0 | `capture_active` | Capture is currently running. |
+
+Raw sample packets use the full 40-bit response payload:
+
+```text
+byte0       0xa0
+byte1..4    sample_index, big-endian 32-bit
+byte5       sample bits, logic_i[7:0]
+```
+
+The host validates every sample index during legacy and bulk readout. A skipped,
+repeated, or out-of-order packet fails the capture instead of writing a corrupt
+VCD.
+
+Continuous page readout starts with a page header:
+
+```text
+byte0       0xa3
+byte1       page flags, bit 0 is page id
+byte2..5    page sample count, big-endian 32-bit
+```
+
+The FPGA then streams packed sample packets:
+
+```text
+byte0       0xa2
+byte1       valid sample count, 1 through 4
+byte2..5    up to four logic_i[7:0] samples in order
+```
+
+The host writes continuous pages directly to the VCD as they arrive instead of
+holding the whole capture in Python memory.
+
+Useful `CMD_STATUS` selectors for continuous mode:
+
+| Argument | Value |
+| ---: | --- |
+| `7` | Completed pages waiting for host readout. |
+| `8` | Total pages completed by the sampler. |
+| `9` | Total pages streamed to the host. |
+| `10` | Dropped page events because the host fell behind. |
+| `11` | Continuous samples accepted into page RAM. |
+| `13` | Page-wait state; `1` means sampling is waiting for a page to become free. |
 
 ### Troubleshooting
 
@@ -299,10 +523,53 @@ If the service is running but capture still fails, verify:
 * `rah.service` is using the active DRM connector.
 * The board has the expected `rah-service`, `librah`, and Python dependencies.
 
+If reset, info, and divider commands respond but continuous start fails with:
+
+```text
+RAH response app=1 data=7f2300000001
+RuntimeError: FPGA rejected command 0x23 with error 0x01
+```
+
+the host script is newer than the flashed bitstream. Error `0x01` is
+`ERR_BAD_CMD`, and command `0x23` is `CMD_CONT_START`. Rebuild and flash from
+RTL that contains `CMD_CONT_START` and `CMD_READ_PAGE`:
+
+```sh
+grep -n "CMD_CONT_START\|CMD_READ_PAGE" "/path/to/efinity/project/rtl/openlogicbit_rah_app.v"
+```
+
 Useful diagnostic commands:
 
 ```sh
 for x in /sys/class/drm/card*-*/status; do echo "$x: $(cat "$x")"; done
 dpkg -l | grep -E 'rah|vicharak'
 systemctl cat rah.service
+```
+
+In the updated RTL, `CMD_READ_START` uses the command value as a burst length:
+`0` streams all remaining samples for compatibility, and a nonzero value
+streams at most that many sample packets before returning to command mode.
+
+If a bulk read is interrupted, the FPGA app may still be in bulk readout
+mode and may not answer the next `CMD_INFO` request. In that case the next run
+can fail at:
+
+```text
+requesting FPGA capture info
+RAH write app=1 cmd=0x01 value=0
+RAH read app=1 len=6
+ERROR: RAH read timed out for app_id=1
+```
+
+Recover by pressing `Ctrl+C`, then running a one-sample legacy capture to reset
+the app state:
+
+```sh
+sudo python3 tools/rah_olb_capture.py --rah-timeout 10 --timeout 2 --clock-select 25 --sample-rate 25000000 --samples 1 --read-mode legacy -o /tmp/reset_test.vcd
+```
+
+After recovery, retry the validated default bulk readout:
+
+```sh
+sudo python3 tools/rah_olb_capture.py --rah-timeout 10 --clock-select 25 --sample-rate 25000000 --samples 65536 -o capture.vcd
 ```

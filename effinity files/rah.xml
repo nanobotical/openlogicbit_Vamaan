@@ -17,7 +17,7 @@
         <efx:design_file name="rtl/uart.v" version="default" library="default"/>
         <efx:design_file name="rtl/rrq.v" version="default" library="default"/>
         <efx:design_file name="rtl/data_aligner.v" version="default" library="default"/>
-        <efx:design_file name="rtl/rah_version_check.v" version="default" library="default"/>
+        <efx:design_file name="rtl/rah_meta_app.v" version="default" library="default"/>
         <efx:top_vhdl_arch name=""/>
     </efx:design_info>
     <efx:constraint_info>

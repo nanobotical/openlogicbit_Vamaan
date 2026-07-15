@@ -53,6 +53,8 @@ parameter RAH_PACKET_WIDTH = 48;
 parameter ACTIVE_VID_WIDTH = 320;
 parameter ACTIVE_VID_HEIGHT = 240;
 parameter TOTAL_APPS = `TOTAL_APPS + 1;
+parameter DRAM_ADDRESS_WIDTH = 32;
+parameter APP_MODE_WIDTH = 2;
 
 /* Rah Decoder definition for multiple Apps */
 assign my_mipi_rx_DPHY_RSTN = 1'b1;
@@ -61,7 +63,6 @@ assign my_mipi_rx_CLEAR = 1'b0;
 assign my_mipi_rx_LANES = 2'b11;
 assign my_mipi_rx_VC_ENA = 4'b0001;
 
-wire [TOTAL_APPS-1:0] rd_clk;
 wire [TOTAL_APPS-1:0] request_data;
 
 wire [TOTAL_APPS-1:0] data_queue_empty;
@@ -79,7 +80,7 @@ data_aligner #(
 ) da (
     .clk            (rx_pixel_clk),
 
-    .mipi_data      (my_mipi_rx_DATA),
+    .mipi_data      (my_mipi_rx_DATA[RAH_PACKET_WIDTH-1:0]),
     .end_of_packet  (end_of_packet),
     .rx_valid       (my_mipi_rx_VALID),
 
@@ -97,7 +98,7 @@ rah_decoder #(
     .mipi_data                  (aligned_data),
     .mipi_rx_valid              (my_mipi_rx_VALID),
 
-    .rd_clk                     (rd_clk),
+    .rd_clk                     (rx_pixel_clk),
     .request_data               (request_data),
 
     .end_of_packet              (end_of_packet),
@@ -107,31 +108,37 @@ rah_decoder #(
     .error                      (rd_error)
 );
 
-assign rd_clk[0] = rx_pixel_clk;
-assign wr_clk[0] = rx_pixel_clk;
-
-/* Rah Version verifier */
-rah_version_check #(
-    .RAH_PACKET_WIDTH(RAH_PACKET_WIDTH)
-) rvc (
-    .clk            (rx_pixel_clk),
-    .in_data        (`GET_DATA_RAH(0)),
-    .q_empty        (data_queue_empty[0]),
-
-    .request_data   (request_data[0]),
-    .w_en           (write_apps_data[0]),
-    .out_data       (`SET_DATA_RAH(0))
-);
-
-assign uart_tx_pin = 1'b1;
+wire [(2*TOTAL_APPS*DRAM_ADDRESS_WIDTH)-1:0] dram_start_addr;
+wire [(2*TOTAL_APPS*DRAM_ADDRESS_WIDTH)-1:0] dram_stop_addr;
+wire [(2*TOTAL_APPS*APP_MODE_WIDTH)-1:0] dram_app_mode;
 
 /* Send data to processor */
-wire [TOTAL_APPS-1:0] wr_clk;
 wire [(TOTAL_APPS*RAH_PACKET_WIDTH)-1:0] wr_data;
 wire [TOTAL_APPS-1:0] write_apps_data;
 wire [TOTAL_APPS-1:0] wr_fifo_full;
 wire [TOTAL_APPS-1:0] wr_almost_fifo_full;
 wire [TOTAL_APPS-1:0] wr_prog_fifo_full;
+
+/* Rah Version verifier */
+rah_meta_app #(
+    .RAH_PACKET_WIDTH(RAH_PACKET_WIDTH),
+    .TOTAL_APPS(TOTAL_APPS),
+    .DRAM_ADDRESS_WIDTH(DRAM_ADDRESS_WIDTH),
+    .APP_MODE_WIDTH(APP_MODE_WIDTH)
+) rma (
+    .clk                (rx_pixel_clk),
+    .in_data            (`GET_DATA_RAH(0)),
+    .q_empty            (data_queue_empty[0]),
+
+    .request_data       (request_data[0]),
+    .w_en               (write_apps_data[0]),
+    .out_data           (`SET_DATA_RAH(0)),
+    .dram_start_addr    (dram_start_addr),
+    .dram_stop_addr     (dram_stop_addr),
+    .dram_app_mode      (dram_app_mode)
+);
+
+assign uart_tx_pin = 1'b1;
 
 wire vid_gen_clk;
 assign vid_gen_clk = tx_vga_clk;
@@ -152,7 +159,7 @@ rah_encoder #(
     .vid_gen_clk            (vid_gen_clk),
 
     .send_data              (write_apps_data),
-    .wr_clk                 (wr_clk),
+    .wr_clk                 (rx_pixel_clk),
     .wr_data                (wr_data),
 
     .wr_fifo_full           (wr_fifo_full),
@@ -165,9 +172,6 @@ rah_encoder #(
     .hsync_patgen           (hsync),
     .vsync_patgen           (vsync)
 );
-
-assign rd_clk[`OPENLOGICBIT] = rx_pixel_clk;
-assign wr_clk[`OPENLOGICBIT] = rx_pixel_clk;
 
 openlogicbit_rah_app #(
     .RAH_PACKET_WIDTH(RAH_PACKET_WIDTH)
@@ -184,8 +188,8 @@ openlogicbit_rah_app #(
     .sample_i               (logic_i)
 );
 
-assign my_mipi_tx_DPHY_RSTN = ~mipi_out_rst;
-assign my_mipi_tx_RSTN = ~mipi_out_rst;
+assign my_mipi_tx_DPHY_RSTN = 1'b1;
+assign my_mipi_tx_RSTN = 1'b1;
 assign my_mipi_tx_VALID = mipi_valid;
 assign my_mipi_tx_HSYNC = hsync;
 assign my_mipi_tx_VSYNC = vsync;

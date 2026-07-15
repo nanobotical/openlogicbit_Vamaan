@@ -17,20 +17,36 @@ VERSION_APP_ID = 0
 APP_ID = 1
 PACKET_LEN = 6
 MAX_RAH_TRANSFER_BYTES = 100_663_278
+DEFAULT_RAH_READ_CHUNK_BYTES = 768
+MAX_SAFE_BULK_PACKETS = 256
+DEFAULT_BULK_PACKETS = MAX_SAFE_BULK_PACKETS
+CLOCK_SELECT_MHZ = (25, 50, 100)
 
 CMD_INFO = 0x01
 CMD_SET_DIV = 0x10
 CMD_SET_COUNT = 0x11
 CMD_ARM = 0x20
+CMD_ABORT = 0x21
+CMD_RESET = 0x22
+CMD_CONT_START = 0x23
+CMD_STOP = 0x24
+CMD_PAUSE = 0x25
+CMD_RESUME = 0x26
 CMD_STATUS = 0x30
 CMD_READ = 0x40
 CMD_READ_START = 0x41
+CMD_READ_PAGE = 0x43
 
 RESP_ACK = 0x80
 RESP_INFO = 0x81
 RESP_STATUS = 0x82
 RESP_ERROR = 0x7F
 RESP_SAMPLE = 0xA0
+RESP_PACKED = 0xA2
+RESP_PAGE = 0xA3
+
+ERR_BUSY = 0x02
+ERR_NO_DATA = 0x03
 
 
 class RahClient:
@@ -140,6 +156,48 @@ def packet(command: int, value: int = 0, arg: int = 0) -> bytes:
 
 def be32(data: bytes, offset: int = 2) -> int:
     return int.from_bytes(data[offset : offset + 4], "big")
+
+
+def derive_timing(fpga_clock: float, sample_rate: float) -> tuple[int, float]:
+    if sample_rate <= 0 or fpga_clock <= 0:
+        raise ValueError("sample rates must be positive")
+    if sample_rate > fpga_clock:
+        raise ValueError(
+            f"requested sample rate {sample_rate:.0f} exceeds FPGA clock {fpga_clock:.0f}"
+        )
+
+    divider = max(0, round(fpga_clock / sample_rate) - 1)
+    actual_rate = fpga_clock / (divider + 1)
+    return divider, actual_rate
+
+
+def decode_sample_packet(response: bytes, expected_index: int) -> int:
+    if len(response) != PACKET_LEN:
+        raise RuntimeError(f"short sample packet: expected 6 bytes, got {len(response)}")
+    if response[0] != RESP_SAMPLE:
+        raise RuntimeError(
+            f"unexpected packet at sample {expected_index}: {response.hex()}"
+        )
+
+    sample_index = int.from_bytes(response[1:5], "big")
+    if sample_index != expected_index:
+        raise RuntimeError(
+            f"sample index mismatch: expected {expected_index}, got {sample_index} "
+            f"packet={response.hex()}"
+        )
+    return response[5]
+
+
+def decode_packed_packet(response: bytes) -> list[int]:
+    if len(response) != PACKET_LEN:
+        raise RuntimeError(f"short packed packet: expected 6 bytes, got {len(response)}")
+    if response[0] != RESP_PACKED:
+        raise RuntimeError(f"unexpected packed packet: {response.hex()}")
+
+    count = response[1]
+    if count < 1 or count > 4:
+        raise RuntimeError(f"invalid packed sample count {count}: {response.hex()}")
+    return list(response[2 : 2 + count])
 
 
 def timeout_hint(app_id: int, phase: str) -> str:
@@ -297,7 +355,7 @@ def read_samples(rah: RahClient, app_id: int, count: int, rah_timeout_s: float, 
             raise TimeoutError(
                 f"{exc} Timeout happened while reading sample {index + 1}/{count}."
             ) from exc
-        samples.append(int.from_bytes(response[1:6], "big"))
+        samples.append(decode_sample_packet(response, index))
         if (index + 1) % 1024 == 0:
             print(f"read {index + 1}/{count} samples", file=sys.stderr)
     return samples
@@ -343,28 +401,96 @@ def read_samples_bulk(
     count: int,
     rah_timeout_s: float,
     max_read_bytes: int,
+    max_bulk_packets: int,
     verbose: bool,
 ) -> list[int]:
-    start = transact(
+    raw_chunks: list[bytes] = []
+    remaining_samples = count
+    while remaining_samples:
+        burst_samples = (
+            remaining_samples
+            if max_bulk_packets == 0
+            else min(remaining_samples, max_bulk_packets)
+        )
+        command_value = 0 if max_bulk_packets == 0 else burst_samples
+        start = transact(
+            rah,
+            app_id,
+            CMD_READ_START,
+            value=command_value,
+            timeout_s=rah_timeout_s,
+            verbose=verbose,
+            allow_error=True,
+            expected_response=RESP_ACK,
+            expected_ack_cmd=CMD_READ_START,
+        )
+        if start[0] == RESP_ERROR:
+            raise RuntimeError(
+                f"FPGA rejected bulk read command 0x{start[1]:02x} with error 0x{start[5]:02x}"
+            )
+
+        ack_samples = be32(start)
+        if ack_samples == 0 or ack_samples > burst_samples or ack_samples > remaining_samples:
+            raise RuntimeError(
+                f"unexpected bulk read count {ack_samples}; expected at most {burst_samples}"
+            )
+
+        raw_chunks.append(
+            read_exact(
+                rah,
+                app_id,
+                ack_samples * PACKET_LEN,
+                max_read_bytes,
+                rah_timeout_s,
+                verbose,
+            )
+        )
+        remaining_samples -= ack_samples
+        print(f"bulk read {count - remaining_samples}/{count} samples", file=sys.stderr)
+
+    raw = b"".join(raw_chunks)
+
+    samples: list[int] = []
+    for offset in range(0, len(raw), PACKET_LEN):
+        response = raw[offset : offset + PACKET_LEN]
+        samples.append(decode_sample_packet(response, offset // PACKET_LEN))
+    return samples
+
+
+def read_continuous_page(
+    rah: RahClient,
+    app_id: int,
+    rah_timeout_s: float,
+    max_read_bytes: int,
+    verbose: bool,
+) -> list[int] | None:
+    header = transact(
         rah,
         app_id,
-        CMD_READ_START,
+        CMD_READ_PAGE,
         timeout_s=rah_timeout_s,
         verbose=verbose,
         allow_error=True,
-        expected_response=RESP_ACK,
-        expected_ack_cmd=CMD_READ_START,
+        expected_response=RESP_PAGE,
     )
-    if start[0] == RESP_ERROR:
+    if header[0] == RESP_ERROR:
+        if header[5] in (ERR_NO_DATA, ERR_BUSY):
+            return None
         raise RuntimeError(
-            f"FPGA rejected bulk read command 0x{start[1]:02x} with error 0x{start[5]:02x}"
+            f"FPGA rejected page read command 0x{header[1]:02x} with error 0x{header[5]:02x}"
         )
+    if header[0] != RESP_PAGE:
+        raise RuntimeError(f"unexpected page header: {header.hex()}")
 
-    total_len = count * PACKET_LEN
+    sample_count = be32(header)
+    if sample_count == 0:
+        return []
+
+    packet_count = (sample_count + 3) // 4
     raw = read_exact(
         rah,
         app_id,
-        total_len,
+        packet_count * PACKET_LEN,
         max_read_bytes,
         rah_timeout_s,
         verbose,
@@ -372,12 +498,13 @@ def read_samples_bulk(
 
     samples: list[int] = []
     for offset in range(0, len(raw), PACKET_LEN):
-        response = raw[offset : offset + PACKET_LEN]
-        if response[0] != RESP_SAMPLE:
-            raise RuntimeError(
-                f"unexpected packet at sample {offset // PACKET_LEN + 1}: {response.hex()}"
-            )
-        samples.append(int.from_bytes(response[1:6], "big"))
+        samples.extend(decode_packed_packet(raw[offset : offset + PACKET_LEN]))
+    if len(samples) < sample_count:
+        raise RuntimeError(
+            f"packed page ended early: decoded {len(samples)}/{sample_count} samples"
+        )
+    if len(samples) > sample_count:
+        samples = samples[:sample_count]
     return samples
 
 
@@ -391,27 +518,129 @@ def vcd_id(index: int) -> str:
             return "".join(chars)
 
 
-def write_vcd(path: Path, samples: list[int], channels: int, sample_rate: float) -> None:
-    step_ns = max(1, round(1_000_000_000 / sample_rate))
-    ids = [vcd_id(i) for i in range(channels)]
+class VcdStreamWriter:
+    def __init__(self, path: Path, channels: int, sample_rate: float) -> None:
+        self._step_ns = max(1, round(1_000_000_000 / sample_rate))
+        self._ids = [vcd_id(i) for i in range(channels)]
+        self._channels = channels
+        self._index = 0
+        self._previous: int | None = None
+        self._file = path.open("w", encoding="ascii")
 
-    with path.open("w", encoding="ascii") as f:
+        f = self._file
         f.write("$timescale 1 ns $end\n")
         f.write("$scope module logic $end\n")
         for channel in range(channels):
-            f.write(f"$var wire 1 {ids[channel]} ch{channel} $end\n")
+            f.write(f"$var wire 1 {self._ids[channel]} ch{channel} $end\n")
         f.write("$upscope $end\n")
         f.write("$enddefinitions $end\n")
 
-        previous = None
-        for index, sample in enumerate(samples):
-            f.write(f"#{index * step_ns}\n")
-            changed = sample if previous is None else sample ^ previous
-            for channel in range(channels):
-                if previous is None or (changed & (1 << channel)):
+    def write_samples(self, samples: list[int]) -> None:
+        for sample in samples:
+            self._file.write(f"#{self._index * self._step_ns}\n")
+            changed = sample if self._previous is None else sample ^ self._previous
+            for channel in range(self._channels):
+                if self._previous is None or (changed & (1 << channel)):
                     bit = 1 if sample & (1 << channel) else 0
-                    f.write(f"{bit}{ids[channel]}\n")
-            previous = sample
+                    self._file.write(f"{bit}{self._ids[channel]}\n")
+            self._previous = sample
+            self._index += 1
+
+    def close(self) -> None:
+        self._file.close()
+
+
+def write_vcd(path: Path, samples: list[int], channels: int, sample_rate: float) -> None:
+    writer = VcdStreamWriter(path, channels, sample_rate)
+    try:
+        writer.write_samples(samples)
+    finally:
+        writer.close()
+
+
+def run_continuous_capture(
+    rah: RahClient,
+    app_id: int,
+    output: Path,
+    channels: int,
+    actual_rate: float,
+    rah_timeout_s: float,
+    max_read_bytes: int,
+    page_limit: int,
+    poll_interval_s: float,
+    verbose: bool,
+) -> None:
+    start = transact(
+        rah,
+        app_id,
+        CMD_CONT_START,
+        timeout_s=rah_timeout_s,
+        verbose=verbose,
+        expected_response=RESP_ACK,
+        expected_ack_cmd=CMD_CONT_START,
+    )
+    page_depth = be32(start)
+    print(
+        f"continuous capture started, page_depth={page_depth} samples",
+        file=sys.stderr,
+        flush=True,
+    )
+
+    writer = VcdStreamWriter(output, channels, actual_rate)
+    pages = 0
+    samples_written = 0
+    try:
+        while page_limit == 0 or pages < page_limit:
+            page = read_continuous_page(
+                rah,
+                app_id,
+                rah_timeout_s,
+                max_read_bytes,
+                verbose,
+            )
+            if page is None:
+                time.sleep(poll_interval_s)
+                continue
+
+            writer.write_samples(page)
+            pages += 1
+            samples_written += len(page)
+            print(
+                f"continuous page {pages}: wrote {len(page)} samples "
+                f"({samples_written} total)",
+                file=sys.stderr,
+                flush=True,
+            )
+    except KeyboardInterrupt:
+        print("stopping continuous capture", file=sys.stderr, flush=True)
+    finally:
+        with contextlib.suppress(Exception):
+            transact(
+                rah,
+                app_id,
+                CMD_STOP,
+                timeout_s=rah_timeout_s,
+                verbose=verbose,
+                allow_error=True,
+            )
+        with contextlib.suppress(Exception):
+            dropped = transact(
+                rah,
+                app_id,
+                CMD_STATUS,
+                arg=10,
+                timeout_s=rah_timeout_s,
+                verbose=verbose,
+                expected_response=RESP_STATUS,
+            )
+            dropped_pages = be32(dropped)
+            if dropped_pages:
+                print(
+                    f"WARNING: FPGA reported {dropped_pages} dropped page event(s)",
+                    file=sys.stderr,
+                    flush=True,
+                )
+        writer.close()
 
 
 def main() -> int:
@@ -420,19 +649,70 @@ def main() -> int:
     parser.add_argument("-o", "--output", type=Path, default=Path("capture.vcd"))
     parser.add_argument("-n", "--samples", type=int, default=0, help="0 means maximum FPGA depth")
     parser.add_argument("--fpga-clock", type=float, default=100_000_000.0)
+    parser.add_argument(
+        "--clock-select",
+        type=int,
+        choices=CLOCK_SELECT_MHZ,
+        help="use a preset FPGA clock in MHz: 25, 50, or 100; overrides --fpga-clock",
+    )
     parser.add_argument("--sample-rate", type=float, default=10_000_000.0)
     parser.add_argument("--timeout", type=float, default=10.0)
     parser.add_argument("--rah-timeout", type=float, default=3.0)
     parser.add_argument(
+        "--read-mode",
+        choices=("legacy", "bulk"),
+        default="bulk",
+        help=(
+            "one-shot sample readout mode: bulk is fastest; "
+            "legacy reads one sample per command"
+        ),
+    )
+    parser.add_argument(
         "--legacy-read",
-        action="store_true",
-        help="read samples with one command/response per sample instead of bulk readout",
+        action="store_const",
+        const="legacy",
+        dest="read_mode",
+        help="same as --read-mode legacy",
+    )
+    parser.add_argument(
+        "--bulk-read",
+        action="store_const",
+        const="bulk",
+        dest="read_mode",
+        help="same as --read-mode bulk",
     )
     parser.add_argument(
         "--max-read-bytes",
         type=int,
-        default=MAX_RAH_TRANSFER_BYTES,
+        default=DEFAULT_RAH_READ_CHUNK_BYTES,
         help="maximum bytes to request in one rah_read call",
+    )
+    parser.add_argument(
+        "--bulk-packets",
+        type=int,
+        default=DEFAULT_BULK_PACKETS,
+        help=(
+            "maximum sample packets requested from the FPGA in one bulk burst; "
+            f"0 means all remaining, but values above {MAX_SAFE_BULK_PACKETS} "
+            "are rejected for this RAH encoder"
+        ),
+    )
+    parser.add_argument(
+        "--continuous",
+        action="store_true",
+        help="run ping-pong continuous capture and stream completed pages to the VCD",
+    )
+    parser.add_argument(
+        "--continuous-pages",
+        type=int,
+        default=0,
+        help="number of continuous pages to read; 0 runs until Ctrl+C",
+    )
+    parser.add_argument(
+        "--continuous-poll-interval",
+        type=float,
+        default=0.001,
+        help="seconds to wait before polling again when no completed page is ready",
     )
     parser.add_argument(
         "--probe-rah",
@@ -445,16 +725,44 @@ def main() -> int:
         default=0.05,
         help="seconds to wait for stale app responses during startup drain",
     )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="print derived divider/timing and exit before opening RAH",
+    )
     parser.add_argument("-v", "--verbose", action="store_true")
     args = parser.parse_args()
 
-    if args.sample_rate <= 0 or args.fpga_clock <= 0:
-        raise SystemExit("sample rates must be positive")
+    fpga_clock = (
+        float(args.clock_select) * 1_000_000.0
+        if args.clock_select is not None
+        else args.fpga_clock
+    )
+    try:
+        divider, actual_rate = derive_timing(fpga_clock, args.sample_rate)
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
+
     if args.max_read_bytes < PACKET_LEN:
         raise SystemExit("--max-read-bytes must be at least 6")
+    if args.bulk_packets < 0:
+        raise SystemExit("--bulk-packets must be non-negative")
+    if args.bulk_packets > MAX_SAFE_BULK_PACKETS:
+        raise SystemExit(
+            f"--bulk-packets must be <= {MAX_SAFE_BULK_PACKETS}; larger bursts can "
+            "stall on the current RAH encoder's final partial frame"
+        )
+    if args.continuous_pages < 0:
+        raise SystemExit("--continuous-pages must be non-negative")
+    if args.continuous_poll_interval < 0:
+        raise SystemExit("--continuous-poll-interval must be non-negative")
 
-    divider = max(0, round(args.fpga_clock / args.sample_rate) - 1)
-    actual_rate = args.fpga_clock / (divider + 1)
+    if args.dry_run:
+        print(f"fpga_clock_hz={fpga_clock:.0f}")
+        print(f"requested_sample_rate_hz={args.sample_rate:.0f}")
+        print(f"divider={divider}")
+        print(f"actual_sample_rate_hz={actual_rate:.6f}")
+        return 0
 
     rah = RahClient()
     if args.probe_rah:
@@ -471,6 +779,17 @@ def main() -> int:
     if drained:
         print(f"drained {drained} stale app response(s)", file=sys.stderr, flush=True)
 
+    print("resetting logic analyzer app", file=sys.stderr, flush=True)
+    transact(
+        rah,
+        args.app_id,
+        CMD_RESET,
+        timeout_s=args.rah_timeout,
+        verbose=args.verbose,
+        expected_response=RESP_ACK,
+        expected_ack_cmd=CMD_RESET,
+    )
+
     print("requesting FPGA capture info", file=sys.stderr, flush=True)
     info = transact(
         rah,
@@ -484,7 +803,14 @@ def main() -> int:
     max_depth = be32(info)
     sample_count = max_depth if args.samples == 0 else min(args.samples, max_depth)
 
-    print(f"configuring {channels} channels, {sample_count} samples", file=sys.stderr, flush=True)
+    if args.continuous:
+        print(
+            f"configuring {channels} channels for continuous ping-pong capture",
+            file=sys.stderr,
+            flush=True,
+        )
+    else:
+        print(f"configuring {channels} channels, {sample_count} samples", file=sys.stderr, flush=True)
     transact(
         rah,
         args.app_id,
@@ -495,6 +821,23 @@ def main() -> int:
         expected_response=RESP_ACK,
         expected_ack_cmd=CMD_SET_DIV,
     )
+
+    if args.continuous:
+        run_continuous_capture(
+            rah,
+            args.app_id,
+            args.output,
+            channels,
+            actual_rate,
+            args.rah_timeout,
+            args.max_read_bytes,
+            args.continuous_pages,
+            args.continuous_poll_interval,
+            args.verbose,
+        )
+        print(args.output)
+        return 0
+
     transact(
         rah,
         args.app_id,
@@ -524,7 +867,7 @@ def main() -> int:
         file=sys.stderr,
     )
 
-    if args.legacy_read:
+    if args.read_mode == "legacy":
         samples = read_samples(rah, args.app_id, captured, args.rah_timeout, args.verbose)
     else:
         try:
@@ -534,6 +877,7 @@ def main() -> int:
                 captured,
                 args.rah_timeout,
                 args.max_read_bytes,
+                args.bulk_packets,
                 args.verbose,
             )
         except RuntimeError as exc:
