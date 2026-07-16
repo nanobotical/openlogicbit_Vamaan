@@ -624,6 +624,9 @@ class VcdStreamWriter:
             self._previous = sample
             self._index += 1
 
+    def flush(self) -> None:
+        self._file.flush()
+
     def close(self) -> None:
         self._file.close()
 
@@ -646,6 +649,8 @@ def run_continuous_capture(
     max_read_bytes: int,
     page_limit: int,
     poll_interval_s: float,
+    stop_on_drop: bool,
+    flush_pages: int,
     verbose: bool,
 ) -> None:
     start = transact(
@@ -667,6 +672,7 @@ def run_continuous_capture(
     writer = VcdStreamWriter(output, channels, actual_rate)
     pages = 0
     samples_written = 0
+    last_reported_dropped_pages = 0
     try:
         while page_limit == 0 or pages < page_limit:
             page = read_continuous_page(
@@ -683,12 +689,40 @@ def run_continuous_capture(
             writer.write_samples(page)
             pages += 1
             samples_written += len(page)
+            if flush_pages and pages % flush_pages == 0:
+                writer.flush()
             print(
                 f"continuous page {pages}: wrote {len(page)} samples "
                 f"({samples_written} total)",
                 file=sys.stderr,
                 flush=True,
             )
+            dropped = transact(
+                rah,
+                app_id,
+                CMD_STATUS,
+                arg=10,
+                timeout_s=rah_timeout_s,
+                verbose=verbose,
+                expected_response=RESP_STATUS,
+            )
+            dropped_pages = be32(dropped)
+            if dropped_pages != last_reported_dropped_pages:
+                last_reported_dropped_pages = dropped_pages
+                if stop_on_drop:
+                    print(
+                        f"WARNING: FPGA reported {dropped_pages} dropped page event(s); "
+                        f"stopping and saving {output}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    break
+                print(
+                    f"WARNING: FPGA reported {dropped_pages} dropped page event(s); "
+                    "continuing capture with a discontinuity",
+                    file=sys.stderr,
+                    flush=True,
+                )
     except KeyboardInterrupt:
         print("stopping continuous capture", file=sys.stderr, flush=True)
     finally:
@@ -718,6 +752,7 @@ def run_continuous_capture(
                     file=sys.stderr,
                     flush=True,
                 )
+        writer.flush()
         writer.close()
 
 
@@ -791,6 +826,17 @@ def main() -> int:
         type=float,
         default=0.001,
         help="seconds to wait before polling again when no completed page is ready",
+    )
+    parser.add_argument(
+        "--stop-on-drop",
+        action="store_true",
+        help="stop continuous capture when the FPGA reports dropped pages",
+    )
+    parser.add_argument(
+        "--continuous-flush-pages",
+        type=int,
+        default=1,
+        help="flush the VCD after this many continuous pages; 0 flushes only on close",
     )
     parser.add_argument(
         "--trigger-mode",
@@ -887,6 +933,8 @@ def main() -> int:
         raise SystemExit("--continuous-pages must be non-negative")
     if args.continuous_poll_interval < 0:
         raise SystemExit("--continuous-poll-interval must be non-negative")
+    if args.continuous_flush_pages < 0:
+        raise SystemExit("--continuous-flush-pages must be non-negative")
     if args.startup_delay < 0:
         raise SystemExit("--startup-delay must be non-negative")
 
@@ -1029,6 +1077,8 @@ def main() -> int:
             args.max_read_bytes,
             args.continuous_pages,
             args.continuous_poll_interval,
+            args.stop_on_drop,
+            args.continuous_flush_pages,
             args.verbose,
         )
         print(args.output)

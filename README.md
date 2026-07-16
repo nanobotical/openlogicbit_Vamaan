@@ -148,6 +148,70 @@ Validated test: a 100 kHz square wave on channel 3 has a `10000 ns` period. The
 VCD can show rising edges at `480 ns` and `10480 ns` as pre-trigger history; the
 trigger edge is the rising edge at `20480 ns`.
 
+## Trigger Modes
+
+Trigger modes are configured with `--trigger-mode`. Use `--trigger-channel N`
+for a single input, or `--trigger-mask 0xNN` for a multi-channel condition.
+
+| Mode | Condition |
+| --- | --- |
+| `immediate` | Start capturing as soon as `CMD_ARM` is accepted. This is the default and ignores trigger mask/value. |
+| `rising` | Trigger when any selected channel changes from `0` to `1`. |
+| `falling` | Trigger when any selected channel changes from `1` to `0`. |
+| `high` | Trigger when all selected mask bits are `1`. |
+| `low` | Trigger when all selected mask bits are `0`. |
+| `value` | Trigger when `(sample & mask) == (value & mask)`. Use `--trigger-value`. |
+
+Examples:
+
+```sh
+# Rising edge on channel 3:
+sudo python3 tools/rah_olb_capture.py \
+  --rah-timeout 10 \
+  --clock-select 25 \
+  --sample-rate 25000000 \
+  --samples 4096 \
+  --trigger-mode rising \
+  --trigger-channel 3 \
+  --pre-samples 512 \
+  --post-samples 3583 \
+  --bulk-read \
+  --max-read-bytes 768 \
+  -o /tmp/trigger_rising_ch3.vcd
+
+# Falling edge on channel 0:
+sudo python3 tools/rah_olb_capture.py \
+  --rah-timeout 10 \
+  --clock-select 25 \
+  --sample-rate 25000000 \
+  --samples 4096 \
+  --trigger-mode falling \
+  --trigger-channel 0 \
+  --pre-samples 512 \
+  --bulk-read \
+  --max-read-bytes 768 \
+  -o /tmp/trigger_falling_ch0.vcd
+
+# Wait until channels 0..3 equal 0b0101:
+sudo python3 tools/rah_olb_capture.py \
+  --rah-timeout 10 \
+  --clock-select 25 \
+  --sample-rate 25000000 \
+  --samples 4096 \
+  --trigger-mode value \
+  --trigger-mask 0x0f \
+  --trigger-value 0x05 \
+  --pre-samples 1024 \
+  --bulk-read \
+  --max-read-bytes 768 \
+  -o /tmp/trigger_value_05.vcd
+```
+
+Edge triggers use the previous sampled value, so the signal must produce an
+actual transition after the pre-trigger buffer has filled. Level and value
+triggers can fire as soon as the pre-trigger buffer is full if the condition is
+already true.
+
 ## Continuous Capture
 
 Continuous mode uses ping-pong BRAM pages. The FPGA fills one page while the
@@ -167,6 +231,33 @@ sudo python3 tools/rah_olb_capture.py \
 
 Use `--continuous-pages 0` to run until interrupted. If host readout falls
 behind, the FPGA sets overflow and increments the dropped-page counter.
+
+Stop continuous capture in either of these ways:
+
+```sh
+# Stop automatically after four completed pages.
+--continuous --continuous-pages 4
+
+# Run until Ctrl+C.
+--continuous --continuous-pages 0
+```
+
+When you press `Ctrl+C`, the tool sends `CMD_STOP`, flushes and closes the VCD,
+and prints the output path. The VCD is also flushed after each completed page by
+default, so long continuous captures keep the output file current as pages are
+written. Flushes happen at page boundaries; if you interrupt during the first
+page read, the file may contain only the VCD header because no complete page has
+been decoded yet.
+
+At 25 MHz, dropped pages are expected if host readout cannot keep up with the
+FPGA page fill rate. The tool reports dropped pages as a warning and keeps
+capturing by default; the VCD is still useful, but it contains a discontinuity
+between pages. Use `--stop-on-drop` if you want the tool to stop at the first
+reported drop.
+
+Validated behavior: `--continuous-pages 0` keeps running after dropped-page
+warnings, and `Ctrl+C` cleanly stops the FPGA app and saves the VCD after at
+least one completed page has been written.
 
 ## Known-Frequency Check
 
@@ -196,6 +287,7 @@ mismatch, not a RAH upload-speed issue.
 | Bulk | `--samples 0 --bulk-packets 256 --max-read-bytes 768` | Passed at full reported depth. |
 | Triggered one-shot | `--trigger-mode rising --trigger-channel 3 --pre-samples 512 --post-samples 3583` | Passed with 100 kHz square wave. |
 | Continuous | `--continuous --continuous-pages 4 --max-read-bytes 768` | Passed. |
+| Continuous manual stop | `--continuous --continuous-pages 0 --max-read-bytes 768` | Passed; dropped-page warnings are reported, capture continues, and `Ctrl+C` saves the VCD. |
 
 Known unsafe/limited settings:
 
@@ -218,6 +310,8 @@ Known unsafe/limited settings:
 | `--bulk-packets` | Max sample packets per bulk burst. Keep at or below `256`. |
 | `--continuous` | Run ping-pong continuous capture. |
 | `--continuous-pages` | Number of completed pages to read. `0` means until Ctrl+C. |
+| `--continuous-flush-pages` | Flush the VCD after this many continuous pages. Default is `1`; `0` flushes only on close. |
+| `--stop-on-drop` | Stop continuous capture when the FPGA reports dropped pages. By default drops are warned and capture continues. |
 | `--trigger-mode` | `immediate`, `rising`, `falling`, `high`, `low`, or `value`. |
 | `--trigger-channel` | Single channel trigger shortcut. |
 | `--trigger-mask` | Multi-channel trigger mask. |
