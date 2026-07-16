@@ -25,6 +25,9 @@ CLOCK_SELECT_MHZ = (25, 50, 100)
 CMD_INFO = 0x01
 CMD_SET_DIV = 0x10
 CMD_SET_COUNT = 0x11
+CMD_SET_TRIGGER = 0x12
+CMD_SET_PRE = 0x13
+CMD_SET_POST = 0x14
 CMD_ARM = 0x20
 CMD_ABORT = 0x21
 CMD_RESET = 0x22
@@ -47,6 +50,15 @@ RESP_PAGE = 0xA3
 
 ERR_BUSY = 0x02
 ERR_NO_DATA = 0x03
+
+TRIGGER_MODES = {
+    "immediate": 0,
+    "rising": 1,
+    "falling": 2,
+    "high": 3,
+    "low": 4,
+    "value": 5,
+}
 
 
 class RahClient:
@@ -158,6 +170,13 @@ def be32(data: bytes, offset: int = 2) -> int:
     return int.from_bytes(data[offset : offset + 4], "big")
 
 
+def parse_u32(text: str) -> int:
+    value = int(text, 0)
+    if value < 0 or value > 0xFFFFFFFF:
+        raise argparse.ArgumentTypeError("value must be between 0 and 0xffffffff")
+    return value
+
+
 def derive_timing(fpga_clock: float, sample_rate: float) -> tuple[int, float]:
     if sample_rate <= 0 or fpga_clock <= 0:
         raise ValueError("sample rates must be positive")
@@ -212,7 +231,9 @@ def timeout_hint(app_id: int, phase: str) -> str:
     return (
         f"RAH read timed out for app_id={app_id}. The outgoing packet was accepted, "
         "but no response packet arrived from that FPGA app. Check the app id and "
-        "FPGA-side RAH app wiring."
+        "FPGA-side RAH app wiring. If this happens immediately after programming, "
+        "stop rah.service before bitman, restart it after programming, wait a few "
+        "seconds, then retry with --verbose."
     )
 
 
@@ -455,6 +476,63 @@ def read_samples_bulk(
         response = raw[offset : offset + PACKET_LEN]
         samples.append(decode_sample_packet(response, offset // PACKET_LEN))
     return samples
+
+
+def build_trigger_config(args: argparse.Namespace, channels: int, sample_count: int) -> tuple[int, int, int, int, int]:
+    mode = TRIGGER_MODES[args.trigger_mode]
+    if args.continuous and (
+        mode != TRIGGER_MODES["immediate"] or args.pre_samples or args.post_samples is not None
+    ):
+        raise SystemExit("trigger/pre/post capture is currently supported for one-shot mode only")
+
+    if mode == TRIGGER_MODES["immediate"]:
+        if args.pre_samples:
+            raise SystemExit("--pre-samples requires a non-immediate --trigger-mode")
+        if args.post_samples is not None:
+            raise SystemExit("--post-samples requires a non-immediate --trigger-mode")
+        return mode, 0x01, 0x01, 0, max(sample_count - 1, 0)
+
+    if args.trigger_channel is not None:
+        if args.trigger_channel < 0 or args.trigger_channel >= channels:
+            raise SystemExit(f"--trigger-channel must be between 0 and {channels - 1}")
+        channel_mask = 1 << args.trigger_channel
+        if args.trigger_mask is not None and args.trigger_mask != channel_mask:
+            raise SystemExit("--trigger-channel and --trigger-mask select different inputs")
+        mask = channel_mask
+    else:
+        mask = 0x01 if args.trigger_mask is None else args.trigger_mask
+
+    if mask <= 0 or mask >= (1 << channels):
+        raise SystemExit(f"--trigger-mask must select at least one of the {channels} channels")
+
+    if mode == TRIGGER_MODES["high"]:
+        value = mask
+    elif mode in (TRIGGER_MODES["low"], TRIGGER_MODES["rising"], TRIGGER_MODES["falling"]):
+        value = 0
+    else:
+        value = 0 if args.trigger_value is None else args.trigger_value
+
+    if value >= (1 << channels):
+        raise SystemExit(f"--trigger-value must fit in {channels} channels")
+
+    pre_samples = args.pre_samples
+    if pre_samples < 0:
+        raise SystemExit("--pre-samples must be non-negative")
+    if pre_samples >= sample_count:
+        raise SystemExit("--pre-samples must be less than the requested one-shot sample count")
+
+    if args.post_samples is None:
+        post_samples = sample_count - pre_samples - 1
+    else:
+        post_samples = args.post_samples
+    if post_samples < 0:
+        raise SystemExit("--post-samples must be non-negative")
+
+    total = pre_samples + 1 + post_samples
+    if total <= 0 or total > sample_count:
+        raise SystemExit("pre-samples + trigger sample + post-samples must fit in --samples")
+
+    return mode, mask & 0xFF, value & 0xFF, pre_samples, post_samples
 
 
 def read_continuous_page(
@@ -715,9 +793,62 @@ def main() -> int:
         help="seconds to wait before polling again when no completed page is ready",
     )
     parser.add_argument(
+        "--trigger-mode",
+        choices=tuple(TRIGGER_MODES),
+        default="immediate",
+        help=(
+            "one-shot trigger mode: immediate, rising, falling, high, low, or value"
+        ),
+    )
+    parser.add_argument(
+        "--trigger-channel",
+        type=int,
+        help="single channel index to trigger on; shorthand for a one-bit trigger mask",
+    )
+    parser.add_argument(
+        "--trigger-mask",
+        type=parse_u32,
+        help="bit mask of channels used by the trigger, for example 0x01",
+    )
+    parser.add_argument(
+        "--trigger-value",
+        type=parse_u32,
+        help="value used by --trigger-mode value, masked by --trigger-mask",
+    )
+    parser.add_argument(
+        "--pre-samples",
+        type=int,
+        default=0,
+        help="number of samples to keep before the trigger sample in one-shot mode",
+    )
+    parser.add_argument(
+        "--post-samples",
+        type=int,
+        help=(
+            "number of samples to capture after the trigger sample; default fills "
+            "the requested one-shot sample count"
+        ),
+    )
+    parser.add_argument(
         "--probe-rah",
         action="store_true",
         help="probe built-in RAH app_id 0 before running the logic capture",
+    )
+    parser.add_argument(
+        "--startup-delay",
+        type=float,
+        default=0.0,
+        help="seconds to wait after clearing stale responses before sending the first app command",
+    )
+    parser.add_argument(
+        "--skip-reset",
+        action="store_true",
+        help="do not send the startup CMD_RESET; useful when diagnosing reset-response timeouts",
+    )
+    parser.add_argument(
+        "--ignore-reset-timeout",
+        action="store_true",
+        help="continue to CMD_INFO if startup CMD_RESET times out",
     )
     parser.add_argument(
         "--drain-timeout",
@@ -756,6 +887,8 @@ def main() -> int:
         raise SystemExit("--continuous-pages must be non-negative")
     if args.continuous_poll_interval < 0:
         raise SystemExit("--continuous-poll-interval must be non-negative")
+    if args.startup_delay < 0:
+        raise SystemExit("--startup-delay must be non-negative")
 
     if args.dry_run:
         print(f"fpga_clock_hz={fpga_clock:.0f}")
@@ -779,16 +912,33 @@ def main() -> int:
     if drained:
         print(f"drained {drained} stale app response(s)", file=sys.stderr, flush=True)
 
-    print("resetting logic analyzer app", file=sys.stderr, flush=True)
-    transact(
-        rah,
-        args.app_id,
-        CMD_RESET,
-        timeout_s=args.rah_timeout,
-        verbose=args.verbose,
-        expected_response=RESP_ACK,
-        expected_ack_cmd=CMD_RESET,
-    )
+    if args.startup_delay:
+        print(f"waiting {args.startup_delay:.3f}s before first app command", file=sys.stderr, flush=True)
+        time.sleep(args.startup_delay)
+
+    if args.skip_reset:
+        print("skipping startup reset", file=sys.stderr, flush=True)
+    else:
+        print("resetting logic analyzer app", file=sys.stderr, flush=True)
+        try:
+            transact(
+                rah,
+                args.app_id,
+                CMD_RESET,
+                timeout_s=args.rah_timeout,
+                verbose=args.verbose,
+                expected_response=RESP_ACK,
+                expected_ack_cmd=CMD_RESET,
+            )
+        except TimeoutError:
+            if not args.ignore_reset_timeout:
+                raise
+            print(
+                "startup reset timed out; continuing to CMD_INFO because "
+                "--ignore-reset-timeout was set",
+                file=sys.stderr,
+                flush=True,
+            )
 
     print("requesting FPGA capture info", file=sys.stderr, flush=True)
     info = transact(
@@ -802,6 +952,11 @@ def main() -> int:
     channels = info[1]
     max_depth = be32(info)
     sample_count = max_depth if args.samples == 0 else min(args.samples, max_depth)
+    trigger_mode, trigger_mask, trigger_value, pre_samples, post_samples = build_trigger_config(
+        args,
+        channels,
+        sample_count,
+    )
 
     if args.continuous:
         print(
@@ -821,6 +976,47 @@ def main() -> int:
         expected_response=RESP_ACK,
         expected_ack_cmd=CMD_SET_DIV,
     )
+
+    if args.trigger_mode != "immediate":
+        trigger_value_word = ((trigger_mask & 0xFF) << 8) | (trigger_value & 0xFF)
+        transact(
+            rah,
+            args.app_id,
+            CMD_SET_TRIGGER,
+            trigger_value_word,
+            arg=trigger_mode,
+            timeout_s=args.rah_timeout,
+            verbose=args.verbose,
+            expected_response=RESP_ACK,
+            expected_ack_cmd=CMD_SET_TRIGGER,
+        )
+        transact(
+            rah,
+            args.app_id,
+            CMD_SET_PRE,
+            pre_samples,
+            timeout_s=args.rah_timeout,
+            verbose=args.verbose,
+            expected_response=RESP_ACK,
+            expected_ack_cmd=CMD_SET_PRE,
+        )
+        transact(
+            rah,
+            args.app_id,
+            CMD_SET_POST,
+            post_samples,
+            timeout_s=args.rah_timeout,
+            verbose=args.verbose,
+            expected_response=RESP_ACK,
+            expected_ack_cmd=CMD_SET_POST,
+        )
+        print(
+            "trigger configured: "
+            f"mode={args.trigger_mode}, mask=0x{trigger_mask:02x}, "
+            f"value=0x{trigger_value:02x}, pre={pre_samples}, post={post_samples}",
+            file=sys.stderr,
+            flush=True,
+        )
 
     if args.continuous:
         run_continuous_capture(
@@ -859,7 +1055,25 @@ def main() -> int:
     )
 
     print("waiting for capture to complete", file=sys.stderr, flush=True)
-    captured = wait_done(rah, args.app_id, args.timeout, args.rah_timeout, args.verbose)
+    try:
+        captured = wait_done(rah, args.app_id, args.timeout, args.rah_timeout, args.verbose)
+    except TimeoutError as exc:
+        with contextlib.suppress(Exception):
+            transact(
+                rah,
+                args.app_id,
+                CMD_ABORT,
+                timeout_s=args.rah_timeout,
+                verbose=args.verbose,
+                allow_error=True,
+            )
+        if args.trigger_mode != "immediate":
+            raise TimeoutError(
+                f"triggered capture did not complete within {args.timeout:.1f}s; "
+                f"no {args.trigger_mode} trigger was observed on mask "
+                f"0x{trigger_mask:02x}"
+            ) from exc
+        raise
     captured = min(captured, sample_count)
     print(
         f"captured {captured} samples, {channels} channels, "

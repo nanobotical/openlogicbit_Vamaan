@@ -41,6 +41,9 @@ module openlogicbit_rah_app
 localparam CMD_INFO       = 8'h01;
 localparam CMD_SET_DIV    = 8'h10;
 localparam CMD_SET_COUNT  = 8'h11;
+localparam CMD_SET_TRIGGER = 8'h12;
+localparam CMD_SET_PRE    = 8'h13;
+localparam CMD_SET_POST   = 8'h14;
 localparam CMD_ARM        = 8'h20;
 localparam CMD_ABORT      = 8'h21;
 localparam CMD_RESET      = 8'h22;
@@ -68,6 +71,13 @@ localparam ERR_NO_DATA    = 8'h03;
 localparam PAGE_DEPTH     = SAMPLE_DEPTH / 2;
 localparam PAGE_DEPTH_W   = SAMPLE_DEPTH_W - 1;
 
+localparam TRIG_IMMEDIATE = 3'd0;
+localparam TRIG_RISING    = 3'd1;
+localparam TRIG_FALLING   = 3'd2;
+localparam TRIG_HIGH      = 3'd3;
+localparam TRIG_LOW       = 3'd4;
+localparam TRIG_VALUE     = 3'd5;
+
 localparam CMD_IDLE       = 3'd0;
 localparam CMD_WAIT0      = 3'd1;
 localparam CMD_WAIT1      = 3'd2;
@@ -93,6 +103,8 @@ reg overflow_q;
 reg readout_active_q;
 reg readout_prefetch_valid_q;
 reg readout_sample_valid_q;
+reg trigger_seen_q;
+reg sample_prev_valid_q;
 
 reg [RAH_PACKET_WIDTH-1:0] ctrl_frame_q;
 reg ctrl_valid_q;
@@ -107,6 +119,16 @@ reg [31:0] output_stall_count_q;
 reg [31:0] completed_page_count_q;
 reg [31:0] streamed_page_count_q;
 reg [31:0] dropped_page_count_q;
+
+reg [2:0] trigger_mode_q;
+reg [NUM_CHANNELS-1:0] trigger_mask_q;
+reg [NUM_CHANNELS-1:0] trigger_value_q;
+reg [31:0] pre_samples_q;
+reg [31:0] post_samples_q;
+reg [NUM_CHANNELS-1:0] sample_prev_q;
+reg [SAMPLE_DEPTH_W-1:0] trigger_read_start_q;
+reg [SAMPLE_DEPTH_W:0] trigger_pre_count_q;
+reg [SAMPLE_DEPTH_W:0] post_count_q;
 
 reg continuous_mode_q;
 reg capture_paused_q;
@@ -140,8 +162,23 @@ wire [7:0]  cmd_w     = cmd_q[47:40];
 wire [7:0]  arg_w     = cmd_q[39:32];
 wire [31:0] value_w   = cmd_q[31:0];
 wire [31:0] depth_w   = SAMPLE_DEPTH[31:0];
+wire [31:0] max_pre_w = SAMPLE_DEPTH[31:0] - 32'd1;
 wire [31:0] target_w  = (requested_samples_q == 32'd0 || requested_samples_q > depth_w) ?
                          depth_w : requested_samples_q;
+wire [31:0] pre_target_32_w = (pre_samples_q > max_pre_w) ? max_pre_w : pre_samples_q;
+wire [31:0] post_target_32_w = (post_samples_q > max_pre_w) ? max_pre_w : post_samples_q;
+wire [SAMPLE_DEPTH_W:0] pre_target_w = pre_target_32_w[SAMPLE_DEPTH_W:0];
+wire [SAMPLE_DEPTH_W:0] post_target_w = post_target_32_w[SAMPLE_DEPTH_W:0];
+wire [SAMPLE_DEPTH_W:0] trigger_pre_available_w =
+    (capture_count_q > pre_target_w) ? pre_target_w : capture_count_q;
+wire [SAMPLE_DEPTH_W-1:0] trigger_read_start_w =
+    write_ptr_q - trigger_pre_available_w[SAMPLE_DEPTH_W-1:0];
+wire [SAMPLE_DEPTH_W:0] post_count_next_w =
+    post_count_q + {{SAMPLE_DEPTH_W{1'b0}}, 1'b1};
+wire [SAMPLE_DEPTH_W:0] trigger_total_at_trigger_w =
+    trigger_pre_available_w + {{SAMPLE_DEPTH_W{1'b0}}, 1'b1};
+wire [SAMPLE_DEPTH_W:0] trigger_total_after_post_w =
+    trigger_pre_count_q + {{SAMPLE_DEPTH_W{1'b0}}, 1'b1} + post_count_next_w;
 wire [31:0] capture_count_32_w = {{(32-SAMPLE_DEPTH_W-1){1'b0}}, capture_count_q};
 wire [31:0] read_remaining_32_w = {{(32-SAMPLE_DEPTH_W-1){1'b0}}, read_remaining_q};
 wire [31:0] readout_target_32_w = (value_w == 32'd0 || value_w > read_remaining_32_w) ?
@@ -181,6 +218,22 @@ wire [PAGE_DEPTH_W-1:0] capture_write_offset_w =
     continuous_mode_q ? page_write_offset_q : write_ptr_q[PAGE_DEPTH_W-1:0];
 wire packed_can_fetch_w = packed_readout_active_q && !packed_send_pending_q &&
                           packed_remaining_q != 32'd0;
+wire trigger_mask_any_w = trigger_mask_q != {NUM_CHANNELS{1'b0}};
+wire trigger_rising_w = sample_prev_valid_q &&
+                        |((~sample_prev_q) & sample_i & trigger_mask_q);
+wire trigger_falling_w = sample_prev_valid_q &&
+                         |(sample_prev_q & (~sample_i) & trigger_mask_q);
+wire trigger_high_w = ((sample_i & trigger_mask_q) == trigger_mask_q);
+wire trigger_low_w = ((sample_i & trigger_mask_q) == {NUM_CHANNELS{1'b0}});
+wire trigger_value_w = ((sample_i & trigger_mask_q) == (trigger_value_q & trigger_mask_q));
+wire trigger_armed_w = capture_count_q >= pre_target_w;
+wire trigger_match_w =
+    trigger_armed_w && trigger_mask_any_w &&
+    ((trigger_mode_q == TRIG_RISING  && trigger_rising_w) ||
+     (trigger_mode_q == TRIG_FALLING && trigger_falling_w) ||
+     (trigger_mode_q == TRIG_HIGH    && trigger_high_w) ||
+     (trigger_mode_q == TRIG_LOW     && trigger_low_w) ||
+     (trigger_mode_q == TRIG_VALUE   && trigger_value_w));
 
 function [31:0] status_value;
     input [7:0] selector;
@@ -220,6 +273,8 @@ begin
     readout_active_q    <= 1'b0;
     readout_prefetch_valid_q <= 1'b0;
     readout_sample_valid_q   <= 1'b0;
+    trigger_seen_q      <= 1'b0;
+    sample_prev_valid_q <= 1'b0;
     div_count_q         <= 32'd0;
     capture_count_q     <= {(SAMPLE_DEPTH_W+1){1'b0}};
     read_remaining_q    <= {(SAMPLE_DEPTH_W+1){1'b0}};
@@ -227,6 +282,10 @@ begin
     write_ptr_q         <= {SAMPLE_DEPTH_W{1'b0}};
     read_ptr_q          <= {SAMPLE_DEPTH_W{1'b0}};
     read_index_q        <= 32'd0;
+    sample_prev_q       <= {NUM_CHANNELS{1'b0}};
+    trigger_read_start_q <= {SAMPLE_DEPTH_W{1'b0}};
+    trigger_pre_count_q <= {(SAMPLE_DEPTH_W+1){1'b0}};
+    post_count_q        <= {(SAMPLE_DEPTH_W+1){1'b0}};
     stream_frame_q      <= {RAH_PACKET_WIDTH{1'b0}};
     stream_valid_q      <= 1'b0;
     completed_page_count_q <= 32'd0;
@@ -258,6 +317,16 @@ begin
 end
 endtask
 
+task reset_trigger_config;
+begin
+    trigger_mode_q  <= TRIG_IMMEDIATE;
+    trigger_mask_q  <= {{(NUM_CHANNELS-1){1'b0}}, 1'b1};
+    trigger_value_q <= {{(NUM_CHANNELS-1){1'b0}}, 1'b1};
+    pre_samples_q   <= 32'd0;
+    post_samples_q  <= SAMPLE_DEPTH[31:0] - 32'd1;
+end
+endtask
+
 always @(posedge clk)
 begin
     if (rst)
@@ -276,6 +345,7 @@ begin
         sample_sent_count_q <= 32'd0;
         response_drop_count_q <= 32'd0;
         output_stall_count_q  <= 32'd0;
+        reset_trigger_config();
         reset_app_state();
     end
     else
@@ -401,7 +471,7 @@ begin
                             page_write_offset_q <= page_write_offset_q + {{(PAGE_DEPTH_W-1){1'b0}}, 1'b1};
                     end
                 end
-                else
+                else if (trigger_mode_q == TRIG_IMMEDIATE)
                 begin
                     write_ptr_q             <= write_ptr_q + {{(SAMPLE_DEPTH_W-1){1'b0}}, 1'b1};
                     capture_count_q         <= capture_count_q + {{SAMPLE_DEPTH_W{1'b0}}, 1'b1};
@@ -415,6 +485,54 @@ begin
                         read_remaining_q <= capture_count_q + {{SAMPLE_DEPTH_W{1'b0}}, 1'b1};
                         memory_read_page_q   <= 1'b0;
                         memory_read_offset_q <= {PAGE_DEPTH_W{1'b0}};
+                    end
+                end
+                else
+                begin
+                    sample_prev_q       <= sample_i;
+                    sample_prev_valid_q <= 1'b1;
+                    write_ptr_q         <= write_ptr_q + {{(SAMPLE_DEPTH_W-1){1'b0}}, 1'b1};
+
+                    if (!trigger_seen_q)
+                    begin
+                        if (capture_count_q != SAMPLE_DEPTH[SAMPLE_DEPTH_W:0])
+                            capture_count_q <= capture_count_q + {{SAMPLE_DEPTH_W{1'b0}}, 1'b1};
+
+                        if (trigger_match_w)
+                        begin
+                            trigger_seen_q       <= 1'b1;
+                            trigger_read_start_q <= trigger_read_start_w;
+                            trigger_pre_count_q  <= trigger_pre_available_w;
+                            post_count_q         <= {(SAMPLE_DEPTH_W+1){1'b0}};
+                            capture_count_q      <= trigger_total_at_trigger_w;
+
+                            if (post_target_w == {(SAMPLE_DEPTH_W+1){1'b0}})
+                            begin
+                                capture_active_q <= 1'b0;
+                                capture_done_q   <= 1'b1;
+                                read_ptr_q       <= trigger_read_start_w;
+                                read_index_q     <= 32'd0;
+                                read_remaining_q <= trigger_total_at_trigger_w;
+                                memory_read_page_q   <= trigger_read_start_w[SAMPLE_DEPTH_W-1];
+                                memory_read_offset_q <= trigger_read_start_w[PAGE_DEPTH_W-1:0];
+                            end
+                        end
+                    end
+                    else
+                    begin
+                        post_count_q     <= post_count_next_w;
+                        capture_count_q  <= trigger_total_after_post_w;
+
+                        if (post_count_next_w >= post_target_w)
+                        begin
+                            capture_active_q <= 1'b0;
+                            capture_done_q   <= 1'b1;
+                            read_ptr_q       <= trigger_read_start_q;
+                            read_index_q     <= 32'd0;
+                            read_remaining_q <= trigger_total_after_post_w;
+                            memory_read_page_q   <= trigger_read_start_q[SAMPLE_DEPTH_W-1];
+                            memory_read_offset_q <= trigger_read_start_q[PAGE_DEPTH_W-1:0];
+                        end
                     end
                 end
             end
@@ -465,6 +583,31 @@ begin
                     queue_control_response({RESP_ACK, CMD_SET_COUNT, value_w});
                 end
 
+                CMD_SET_TRIGGER:
+                begin
+                    if (arg_w[2:0] > TRIG_VALUE)
+                        queue_control_response({RESP_ERROR, CMD_SET_TRIGGER, 24'b0, ERR_BAD_CMD});
+                    else
+                    begin
+                        trigger_mode_q  <= arg_w[2:0];
+                        trigger_mask_q  <= value_w[15:8];
+                        trigger_value_q <= value_w[7:0];
+                        queue_control_response({RESP_ACK, CMD_SET_TRIGGER, value_w});
+                    end
+                end
+
+                CMD_SET_PRE:
+                begin
+                    pre_samples_q <= value_w;
+                    queue_control_response({RESP_ACK, CMD_SET_PRE, value_w});
+                end
+
+                CMD_SET_POST:
+                begin
+                    post_samples_q <= value_w;
+                    queue_control_response({RESP_ACK, CMD_SET_POST, value_w});
+                end
+
                 CMD_ARM:
                 begin
                     if (capture_active_q)
@@ -503,6 +646,7 @@ begin
                 begin
                     if (ctrl_valid_q && !ctrl_drain_w)
                         response_drop_count_q <= response_drop_count_q + 32'd1;
+                    reset_trigger_config();
                     reset_app_state();
                     queue_control_response({RESP_ACK, CMD_RESET, 32'd0});
                 end

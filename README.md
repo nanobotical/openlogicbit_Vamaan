@@ -56,9 +56,9 @@ Main files:
 * Channels: 8 digital inputs.
 * Default app id: `1`, defined as `OPENLOGICBIT` in `RAH-BIT/rtl/rah_var_defs.vh`.
 * Default capture depth: `262144` samples.
-* Validated FPGA clock selections: `--clock-select 25` and `--clock-select 100`.
+* Current bitstream capture clock: `25 MHz` from `rx_pixel_clk`.
 * Default sample rate requested by the tool: `10000000` samples/s.
-* Hardware-tested sample rates: `25000000` and `100000000` samples/s.
+* Hardware-tested timestamp-accurate sample rate: `25000000` samples/s.
 * Continuous mode: ping-pong page capture with packed page readout.
 * Output format: VCD.
 * Viewer: PulseView, using `File -> Open`.
@@ -111,14 +111,17 @@ divider = round(fpga_clock / sample_rate) - 1
 actual_sample_rate = fpga_clock / (divider + 1)
 ```
 
-With the default `--fpga-clock 100000000` and `--sample-rate 10000000`, the
-divider is `9`, so the actual sample rate is exactly 10 MHz.
+With the current Vaaman bitstream, the analyzer app is clocked from 25 MHz
+`rx_pixel_clk`. Use `--clock-select 25` for timestamp-accurate VCD output. For
+example, `--clock-select 25 --sample-rate 25000000` gives divider `0`, so the
+actual sample rate is exactly 25 MHz.
 
 The requested sample rate must be positive. If the requested rate does not
 divide evenly into the FPGA clock, the tool rounds to the nearest divider and
 prints the actual rate after capture.
 
-For the common Vaaman clock assumptions, use `--clock-select`:
+For host-side timing calculations, `--clock-select` chooses the FPGA clock value
+used by the Python tool:
 
 ```sh
 python3 tools/rah_olb_capture.py --clock-select 25 --sample-rate 25000000 --dry-run
@@ -126,9 +129,17 @@ python3 tools/rah_olb_capture.py --clock-select 50 --sample-rate 50000000 --dry-
 python3 tools/rah_olb_capture.py --clock-select 100 --sample-rate 100000000 --dry-run
 ```
 
-The current Vaaman Efinity constraints clock the RAH capture app from
-`rx_pixel_clk`, which is constrained at 25 MHz. Select 50 MHz or 100 MHz only
-when the FPGA design actually routes that selected clock to the capture app.
+`--clock-select` does not switch FPGA clocks by itself. The current Vaaman
+Efinity design routes `rx_pixel_clk` to the RAH capture app, and that clock is
+25 MHz. Selecting 50 MHz or 100 MHz in the host tool without changing the FPGA
+clock only changes the VCD timestamps.
+
+Known-frequency check: a 100 kHz square wave generated from a 50 MHz source with
+`HALF_PERIOD_CYCLES = 250` has a 10 us period. With the current bitstream it
+measures correctly when captured with `--clock-select 25 --sample-rate
+25000000`. If the same samples are written with `--clock-select 100
+--sample-rate 100000000`, the VCD appears 4x too fast and the 100 kHz signal
+appears as 400 kHz. That is a timestamp mismatch, not a RAH upload-speed effect.
 
 Common examples:
 
@@ -270,11 +281,12 @@ OpenLogicBit app loaded and `rah.service` active:
 | Bulk | `--samples 65536 --bulk-packets 256 --max-read-bytes 768` | Passed. |
 | Bulk | `--samples 131072 --bulk-packets 256 --max-read-bytes 768` | Passed. |
 | Bulk | `--samples 0 --bulk-packets 256 --max-read-bytes 768` | Passed at full reported depth. |
-| Bulk | `--clock-select 100 --sample-rate 100000000 --samples 1024 --bulk-packets 256 --max-read-bytes 768` | Passed with 100 MHz sampling selected. |
-| Bulk | `--clock-select 100 --sample-rate 100000000 --samples 65536 --bulk-packets 256 --max-read-bytes 768` | Passed with 100 MHz host timing selected. |
-| Bulk | `--clock-select 100 --sample-rate 100000000 --samples 0 --bulk-packets 256 --max-read-bytes 768` | Passed at full reported depth with 100 MHz host timing selected. |
+| Bulk | `--clock-select 100 --sample-rate 100000000 --samples 1024 --bulk-packets 256 --max-read-bytes 768` | Transport passed, but VCD timing is 4x too fast with the current 25 MHz capture clock. |
+| Bulk | `--clock-select 100 --sample-rate 100000000 --samples 65536 --bulk-packets 256 --max-read-bytes 768` | Transport passed, but timestamps do not match the current bitstream clock. |
+| Bulk | `--clock-select 100 --sample-rate 100000000 --samples 0 --bulk-packets 256 --max-read-bytes 768` | Transport passed at full reported depth, but timestamps do not match the current bitstream clock. |
 | Continuous | `--clock-select 25 --sample-rate 25000000 --continuous --continuous-pages 4 --max-read-bytes 768` | Passed. |
-| Continuous | `--clock-select 100 --sample-rate 100000000 --continuous --continuous-pages 4 --max-read-bytes 768` | Passed. |
+| Continuous | `--clock-select 100 --sample-rate 100000000 --continuous --continuous-pages 4 --max-read-bytes 768` | Transport passed, but VCD timing is 4x too fast with the current 25 MHz capture clock. |
+| Triggered one-shot | `--clock-select 25 --sample-rate 25000000 --samples 4096 --trigger-mode rising --trigger-channel 3 --pre-samples 512 --post-samples 3583 --bulk-read --max-read-bytes 768` | Passed with a 100 kHz square wave on channel 3. VCD spans 0 ns to 163800 ns; rising edges repeat every 10000 ns. |
 | Bulk | `--samples 512 --bulk-packets 512 --max-read-bytes 768` | Stalled after 384 samples. |
 | Bulk | `--samples 1024 --bulk-packets 1000 --max-read-bytes 6000` | Stalled after 1000 samples. |
 
@@ -282,10 +294,12 @@ Treat `--bulk-packets 256 --max-read-bytes 768` as the validated one-shot
 transport baseline. Large bulk bursts can stall in the RAH encoder/service
 framing path even though the capture engine itself is healthy. Continuous mode
 does not use `--bulk-packets`; it reads packed page packets and has been tested
-with 768-byte host reads at both 25 MHz and 100 MHz sample selections.
+with 768-byte host reads. Use `--clock-select 25 --sample-rate 25000000` for
+timestamp-accurate VCD files on the current bitstream.
 
 Confirm board-level sample timing by feeding a known frequency into a channel
-and measuring it in the VCD.
+and measuring it in the VCD. The current known-good timing check is a 100 kHz
+square wave that measures correctly with the 25 MHz command.
 
 When writing multi-line shell commands, do not leave a trailing `\` on the last
 line. A final backslash asks the shell for another continuation line. If `-o`
@@ -311,9 +325,18 @@ Important options in `tools/rah_olb_capture.py`:
 | `--continuous` | off | Run ping-pong continuous capture and stream completed pages to the VCD. |
 | `--continuous-pages` | `0` | Number of completed ping-pong pages to read. `0` means run until `Ctrl+C`. |
 | `--continuous-poll-interval` | `0.001` | Seconds to wait before polling again when no page is ready. |
+| `--trigger-mode` | `immediate` | One-shot trigger mode: `immediate`, `rising`, `falling`, `high`, `low`, or `value`. |
+| `--trigger-channel` | off | Single channel index to trigger on. This is shorthand for a one-bit trigger mask. |
+| `--trigger-mask` | off | Bit mask of channels used by the trigger, such as `0x01` for channel 0. |
+| `--trigger-value` | off | Value used by `--trigger-mode value`, masked by `--trigger-mask`. |
+| `--pre-samples` | `0` | Number of samples to keep before the trigger sample. |
+| `--post-samples` | fills request | Number of samples to capture after the trigger sample. |
 | `--legacy-read` | off | Compatibility alias for `--read-mode legacy`. |
 | `--bulk-read` | off | Compatibility alias for `--read-mode bulk`. |
 | `--probe-rah` | off | Probe RAH app id `0` before capture. |
+| `--startup-delay` | `0.0` | Wait this many seconds after draining stale responses before the first app command. Useful after reprogramming. |
+| `--skip-reset` | off | Do not send startup `CMD_RESET`. Use only for diagnosing reset-response timeouts. |
+| `--ignore-reset-timeout` | off | Continue to `CMD_INFO` if startup `CMD_RESET` times out. Use only for diagnostics. |
 | `--drain-timeout` | `0.05` | Time spent draining stale app responses at startup. |
 | `--dry-run` | off | Print derived divider/timing and exit before opening RAH. |
 | `--verbose`, `-v` | off | Print RAH command and response details. |
@@ -326,6 +349,55 @@ problem. The write path splits larger writes into multiple packets if needed.
 The current RAH encoder can stall on a final partial frame if a bulk burst is
 too large, so the capture tool defaults to 256 sample packets per burst and
 rejects larger `--bulk-packets` values.
+
+Triggered one-shot capture keeps a circular pre-trigger buffer until the trigger
+condition matches, then captures the requested post-trigger samples. The output
+VCD starts at the oldest retained pre-trigger sample and includes the trigger
+sample. The FPGA only accepts a trigger after the requested pre-trigger buffer
+has filled, so early input edges remain visible as history instead of ending
+the pre-capture window too soon.
+
+Example: trigger on a rising edge on channel 0, keep 512 samples before the
+trigger, and capture 3583 samples after it (`512 + 1 + 3583 = 4096` total):
+
+```sh
+sudo python3 tools/rah_olb_capture.py \
+  --rah-timeout 10 \
+  --clock-select 25 \
+  --sample-rate 25000000 \
+  --samples 4096 \
+  --trigger-mode rising \
+  --trigger-channel 0 \
+  --pre-samples 512 \
+  --post-samples 3583 \
+  --bulk-read \
+  --max-read-bytes 768 \
+  -o /tmp/capture_trigger_rising.vcd
+```
+
+Validated channel 3 timing example: with `--sample-rate 25000000`,
+`--samples 4096`, `--pre-samples 512`, and `--post-samples 3583`, each sample is
+40 ns. A 100 kHz square wave has a 10000 ns period, so a capture can show rising
+edges at 480 ns and 10480 ns as pre-trigger history. The trigger edge is the
+rising edge at 20480 ns because `512 * 40 ns = 20480 ns`. The final VCD timestamp
+is 163800 ns because sample indexes run from 0 to 4095.
+
+Example: trigger when channels selected by `0x0f` equal `0x05`:
+
+```sh
+sudo python3 tools/rah_olb_capture.py \
+  --rah-timeout 10 \
+  --clock-select 25 \
+  --sample-rate 25000000 \
+  --samples 4096 \
+  --trigger-mode value \
+  --trigger-mask 0x0f \
+  --trigger-value 0x05 \
+  --pre-samples 1024 \
+  --bulk-read \
+  --max-read-bytes 768 \
+  -o /tmp/capture_trigger_value.vcd
+```
 
 Continuous ping-pong mode splits BRAM into two pages. The sampler fills one
 page while the host reads the other as packed sample packets:
@@ -341,7 +413,9 @@ sudo python3 tools/rah_olb_capture.py \
   -o /tmp/capture_continuous.vcd
 ```
 
-For the validated 100 MHz sampling path:
+The following command tests the transport path with 100 MHz host timing selected,
+but it is not timestamp-accurate unless the FPGA capture clock is also changed
+to 100 MHz:
 
 ```sh
 sudo python3 tools/rah_olb_capture.py \
@@ -376,6 +450,9 @@ Supported commands:
 | `0x01` | `CMD_INFO` | Ignored. | Ignored. | `RESP_INFO`: byte 1 is channel count; bytes 2..5 are max depth. | None expected. | First capability check after reset. |
 | `0x10` | `CMD_SET_DIV` | Ignored. | Divider. Sample period is `(divider + 1) / fpga_clock`. | `RESP_ACK`: byte 1 echoes `0x10`; bytes 2..5 echo divider. | None expected. | Set sample rate before one-shot or continuous capture. |
 | `0x11` | `CMD_SET_COUNT` | Ignored. | Requested one-shot sample count. `0` means max depth. | `RESP_ACK`: byte 1 echoes `0x11`; bytes 2..5 echo requested count. | None expected. | One-shot setup only. Continuous mode ignores this count. |
+| `0x12` | `CMD_SET_TRIGGER` | Trigger mode. | `{16'b0, mask[7:0], value[7:0]}`. | `RESP_ACK`: byte 1 echoes `0x12`; bytes 2..5 echo mask/value. | `ERR_BAD_CMD` if mode is invalid. | Configure one-shot trigger matching. |
+| `0x13` | `CMD_SET_PRE` | Ignored. | Pre-trigger sample count. | `RESP_ACK`: byte 1 echoes `0x13`; bytes 2..5 echo count. | None expected. | Configure retained pre-trigger samples. |
+| `0x14` | `CMD_SET_POST` | Ignored. | Post-trigger sample count. | `RESP_ACK`: byte 1 echoes `0x14`; bytes 2..5 echo count. | None expected. | Configure post-trigger samples after the trigger sample. |
 | `0x20` | `CMD_ARM` | Ignored. | Ignored. | `RESP_ACK`: byte 1 echoes `0x20`; bytes 2..5 are the clamped target count. | `ERR_BUSY` if capture is already active. | Start one-shot capture. |
 | `0x21` | `CMD_ABORT` | Ignored. | Ignored. | `RESP_ACK`: byte 1 echoes `0x21`; value `0`. | None expected. | Stop active capture/readout without clearing the loaded bitstream. |
 | `0x22` | `CMD_RESET` | Ignored. | Ignored. | `RESP_ACK`: byte 1 echoes `0x22`; value `0`. | None expected. | Clear app state at startup. This is the first command sent by the host tool. |
@@ -396,9 +473,21 @@ Typical one-shot command sequence:
 | 2 | `CMD_INFO` | Read channel count and max depth. |
 | 3 | `CMD_SET_DIV` | Program the sample divider. |
 | 4 | `CMD_SET_COUNT` | Program requested capture length. |
-| 5 | `CMD_ARM` | Start one-shot capture. |
-| 6 | `CMD_STATUS arg=0` | Poll until the active flag clears and done flag sets. |
-| 7 | `CMD_READ_START value=N` | Stream up to `N` `RESP_SAMPLE` packets per burst. |
+| 5 | `CMD_SET_TRIGGER`, `CMD_SET_PRE`, `CMD_SET_POST` | Optional: configure trigger/pre/post capture. |
+| 6 | `CMD_ARM` | Start one-shot capture. |
+| 7 | `CMD_STATUS arg=0` | Poll until the active flag clears and done flag sets. |
+| 8 | `CMD_READ_START value=N` | Stream up to `N` `RESP_SAMPLE` packets per burst. |
+
+`CMD_SET_TRIGGER` mode values:
+
+| Arg | Mode | Match condition |
+| ---: | --- | --- |
+| `0` | immediate | Start capturing immediately; trigger mask/value are ignored. |
+| `1` | rising | Any masked channel transitions from `0` to `1`. |
+| `2` | falling | Any masked channel transitions from `1` to `0`. |
+| `3` | high | All masked channels are high. |
+| `4` | low | All masked channels are low. |
+| `5` | value | `(sample & mask) == (value & mask)`. |
 
 Typical continuous command sequence:
 
@@ -522,6 +611,58 @@ If the service is running but capture still fails, verify:
 * The app id matches `RAH-BIT/rtl/rah_var_defs.vh`.
 * `rah.service` is using the active DRM connector.
 * The board has the expected `rah-service`, `librah`, and Python dependencies.
+
+If the first app command is accepted but no reset response arrives:
+
+```text
+resetting logic analyzer app
+ERROR: RAH read timed out for app_id=1 ... Command was 0x22.
+```
+
+the host has not reached trigger setup yet. First reprogram with the service
+stopped, then start the service and give it time to bind:
+
+```sh
+sudo systemctl stop rah.service
+sudo bitman -f ./tools/new.hex
+sleep 1
+sudo systemctl start rah.service
+sleep 2
+sudo systemctl status rah.service --no-pager -l
+```
+
+Then run a verbose one-sample probe:
+
+```sh
+sudo python3 tools/rah_olb_capture.py \
+  --rah-timeout 10 \
+  --startup-delay 2 \
+  --clock-select 25 \
+  --sample-rate 25000000 \
+  --samples 1 \
+  --read-mode legacy \
+  -o /tmp/olb_startup_probe.vcd \
+  --verbose
+```
+
+If that still times out on `CMD_RESET`, check whether app id `1` answers
+`CMD_INFO` at all:
+
+```sh
+sudo python3 tools/rah_olb_capture.py \
+  --rah-timeout 10 \
+  --skip-reset \
+  --clock-select 25 \
+  --sample-rate 25000000 \
+  --samples 1 \
+  --read-mode legacy \
+  -o /tmp/olb_skip_reset_probe.vcd \
+  --verbose
+```
+
+If `--skip-reset` also times out at `CMD_INFO`, the flashed bitstream is not
+responding as the OpenLogicBit app at app id `1`. Recheck that `new.hex` was
+built from the current Efinity RTL copy and that the app id has not changed.
 
 If reset, info, and divider commands respond but continuous start fails with:
 
