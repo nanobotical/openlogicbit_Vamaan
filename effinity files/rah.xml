@@ -10,11 +10,9 @@
         <efx:design_file name="rtl/rah_encoder.v" version="default" library="default"/>
         <efx:design_file name="rtl/video_gen.v" version="default" library="default"/>
         <efx:design_file name="rtl/top.v" version="default" library="default"/>
-        <efx:design_file name="rtl/example.v" version="default" library="default"/>
         <efx:design_file name="rtl/openlogicbit_rah_app.v" version="default" library="default"/>
         <efx:design_file name="rtl/rah_var_defs.vh" version="default" library="default"/>
         <efx:design_file name="rtl/rah_decoder.v" version="default" library="default"/>
-        <efx:design_file name="rtl/uart.v" version="default" library="default"/>
         <efx:design_file name="rtl/rrq.v" version="default" library="default"/>
         <efx:design_file name="rtl/data_aligner.v" version="default" library="default"/>
         <efx:design_file name="rtl/rah_meta_app.v" version="default" library="default"/>
