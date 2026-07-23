@@ -76,6 +76,8 @@ localparam CMD_WAIT0      = 3'd1;
 localparam CMD_WAIT1      = 3'd2;
 localparam CMD_POP        = 3'd3;
 localparam CMD_EXEC       = 3'd4;
+localparam CMD_READ_WAIT0 = 3'd5;
+localparam CMD_READ_WAIT1 = 3'd6;
 
 reg [2:0] cmd_state_q;
 reg [RAH_PACKET_WIDTH-1:0] cmd_q;
@@ -146,6 +148,7 @@ reg ram_write_req_q;
 reg ram_write_page_q;
 reg [PAGE_DEPTH_W-1:0] ram_write_offset_q;
 reg [NUM_CHANNELS-1:0] ram_write_sample_q;
+reg ram_read_req_q;
 
 wire [7:0]  cmd_w     = cmd_q[47:40];
 wire [7:0]  arg_w     = cmd_q[39:32];
@@ -280,6 +283,7 @@ begin
     ram_write_page_q        <= 1'b0;
     ram_write_offset_q      <= {PAGE_DEPTH_W{1'b0}};
     ram_write_sample_q      <= {NUM_CHANNELS{1'b0}};
+    ram_read_req_q          <= 1'b0;
 end
 endtask
 
@@ -297,6 +301,7 @@ u_sample_ram
     .write_page_i(ram_write_page_q),
     .write_offset_i(ram_write_offset_q),
     .write_sample_i(ram_write_sample_q),
+    .read_req_i(ram_read_req_q),
     .read_page_i(memory_read_page_q),
     .read_offset_i(memory_read_offset_q),
     .read_sample_o(memory_read_sample_w)
@@ -329,6 +334,7 @@ begin
         send_data    <= 1'b0;
         request_data <= 1'b0;
         ram_write_req_q <= 1'b0;
+        ram_read_req_q  <= 1'b0;
         sample_stage_q <= sample_i;
 
         if ((ctrl_valid_q || stream_valid_q) && wr_fifo_full)
@@ -470,8 +476,6 @@ begin
                         read_ptr_q       <= {SAMPLE_DEPTH_W{1'b0}};
                         read_index_q     <= 32'd0;
                         read_remaining_q <= capture_count_q + {{SAMPLE_DEPTH_W{1'b0}}, 1'b1};
-                        memory_read_page_q   <= 1'b0;
-                        memory_read_offset_q <= {PAGE_DEPTH_W{1'b0}};
                     end
                 end
             end
@@ -498,6 +502,21 @@ begin
         begin
             cmd_q       <= data_frame;
             cmd_state_q <= CMD_EXEC;
+        end
+
+        CMD_READ_WAIT0:
+            cmd_state_q <= CMD_READ_WAIT1;
+
+        CMD_READ_WAIT1:
+        begin
+            if (ctrl_ready_w)
+            begin
+                queue_control_response({RESP_SAMPLE, read_index_q, memory_read_sample_w});
+                read_ptr_q       <= read_ptr_next_w;
+                read_index_q     <= read_index_q + 32'd1;
+                read_remaining_q <= read_remaining_q - {{SAMPLE_DEPTH_W{1'b0}}, 1'b1};
+                cmd_state_q      <= CMD_IDLE;
+            end
         end
 
         CMD_EXEC:
@@ -648,12 +667,10 @@ begin
                         queue_control_response({RESP_ERROR, CMD_READ, 24'b0, ERR_NO_DATA});
                     else
                     begin
-                        queue_control_response({RESP_SAMPLE, read_index_q, memory_read_sample_w});
-                        read_ptr_q       <= read_ptr_next_w;
-                        read_index_q     <= read_index_q + 32'd1;
-                        read_remaining_q <= read_remaining_q - {{SAMPLE_DEPTH_W{1'b0}}, 1'b1};
-                        memory_read_page_q   <= read_ptr_next_w[SAMPLE_DEPTH_W-1];
-                        memory_read_offset_q <= read_ptr_next_w[PAGE_DEPTH_W-1:0];
+                        memory_read_page_q   <= read_ptr_q[SAMPLE_DEPTH_W-1];
+                        memory_read_offset_q <= read_ptr_q[PAGE_DEPTH_W-1:0];
+                        ram_read_req_q       <= 1'b1;
+                        cmd_state_q          <= CMD_READ_WAIT0;
                     end
                 end
 
@@ -700,7 +717,8 @@ begin
                     queue_control_response({RESP_ERROR, cmd_w, 24'b0, ERR_BAD_CMD});
                 endcase
 
-                cmd_state_q <= CMD_IDLE;
+                if (cmd_w != CMD_READ)
+                    cmd_state_q <= CMD_IDLE;
             end
         end
 
@@ -717,6 +735,7 @@ begin
             begin
                 memory_read_page_q      <= read_ptr_q[SAMPLE_DEPTH_W-1];
                 memory_read_offset_q    <= read_ptr_q[PAGE_DEPTH_W-1:0];
+                ram_read_req_q          <= 1'b1;
                 readout_prefetch_valid_q <= 1'b1;
             end
             else if (readout_sample_valid_q && stream_ready_w && !cmd_blocks_stream_w)
@@ -755,6 +774,7 @@ begin
                         streamed_page_count_q   <= streamed_page_count_q + 32'd1;
                         memory_read_page_q      <= read_ptr_q[SAMPLE_DEPTH_W-1];
                         memory_read_offset_q    <= read_ptr_q[PAGE_DEPTH_W-1:0];
+                        ram_read_req_q          <= 1'b1;
                     end
                 end
             end
@@ -764,6 +784,7 @@ begin
                 begin
                     memory_read_page_q      <= packed_page_q;
                     memory_read_offset_q    <= packed_read_offset_q;
+                    ram_read_req_q          <= 1'b1;
                     packed_prefetch_valid_q <= 1'b1;
                 end
                 else if (packed_sample_valid_q)

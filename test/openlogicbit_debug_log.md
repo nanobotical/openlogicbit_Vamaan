@@ -1306,6 +1306,165 @@ Verification:
 - Test RTL elaborates locally.
 - Remaining local warnings are only generated FIFO `begin/end` style warnings.
 
+## 2026-07-23 - Broke App Control Logic Out Of Sample RAM Read Enable Timing Path
+
+Symptom:
+
+- Efinity final STA reported the worst `system_clk` setup path ending at `u_openlogicbit/u_sample_ram/sample_mem0...|RE`.
+- The reported startpoints included:
+  - `u_openlogicbit/cmd_q[45]`
+  - `u_openlogicbit/packed_remaining_q[4]`
+  - `u_openlogicbit/packed_remaining_q[1]`
+- The target was 100 MHz / 10.000 ns, while the report showed about 73.975 MHz maximum analyzed frequency and -3.518 ns worst setup slack.
+- Hold timing still passed.
+
+RTL trace:
+
+- `cmd_q` is the stored 48-bit RAH command frame in `openlogicbit_rah_app.v`.
+- `cmd_q[45]` is part of `cmd_w = cmd_q[47:40]`; the RTL uses `cmd_w` in command decode and in `cmd_blocks_stream_w`.
+- `packed_remaining_q` is the packed page readout sample countdown.
+- `packed_remaining_q` feeds `packed_can_fetch_w`.
+- `packed_can_fetch_w` gates the packed read prefetch branch, which updates `memory_read_page_q` and `memory_read_offset_q`.
+- `openlogicbit_sample_ram.v` previously had no explicit read enable. It always conditionally read one of the two RAM banks:
+
+```verilog
+if (read_page_i)
+    read_sample_o <= sample_mem1[read_offset_i];
+else
+    read_sample_o <= sample_mem0[read_offset_i];
+```
+
+- Because the RAM read bank choice was conditional and ungated, Efinity inferred RAM read-enable logic from the upstream app conditions that determine when `memory_read_page_q` and `memory_read_offset_q` are used.
+- That let command decode and packed-readout countdown logic become part of the inferred RAM RE path.
+
+Fix:
+
+- Added an explicit registered app-side read request, `ram_read_req_q`.
+- Added a `read_req_i` input to `openlogicbit_sample_ram`.
+- The sample RAM now only reads when `read_req_i` is asserted:
+
+```verilog
+if (read_req_i) begin
+    if (read_page_i)
+        read_sample_o <= sample_mem1[read_offset_i];
+    else
+        read_sample_o <= sample_mem0[read_offset_i];
+end
+```
+
+- Asserted `ram_read_req_q` only when the app intentionally issues or primes a RAM read:
+  - capture completion primes sample 0;
+  - `CMD_READ` advances to the next sample;
+  - bulk readout prefetch loads `read_ptr_q`;
+  - packed page readout prefetch loads `packed_read_offset_q`;
+  - packed readout completion restores the normal read pointer.
+
+Expected timing impact:
+
+- The RAM RE endpoint should now be driven by the single registered `ram_read_req_q` path instead of command decode or packed countdown conditions.
+- The reported long route into the RAM RE endpoint should move from `cmd_q` / `packed_remaining_q` driven logic to a shallow register-to-RAM-enable path.
+- This does not intentionally add protocol-visible latency; the existing readout logic already has prefetch/sample-valid staging.
+- `CMD_READ` still relies on the primed read at capture completion for its first returned sample.
+
+Files changed:
+
+- `effinity files/rtl/openlogicbit_rah_app.v`
+- `effinity files/rtl/openlogicbit_sample_ram.v`
+- `test/rtl/openlogicbit_rah_app.v`
+- `test/rtl/openlogicbit_sample_ram.v`
+
+Local verification:
+
+- App-only bulk read test passes:
+
+```text
+PASS sent=20 samples=16
+```
+
+- Top-level response bridge bulk read test passes:
+
+```text
+PASS rx_sent=20 rx_samples=16
+```
+
+- Main Efinity RTL set elaborates locally with `iverilog`.
+- The local machine does not have Efinity tools on PATH, so full `efx_map` / place-and-route / STA must be rerun on the Efinity machine.
+
+Required Efinity validation:
+
+- Rebuild from `effinity files/rah.xml`.
+- Confirm the previous worst endpoint `u_openlogicbit/u_sample_ram/sample_mem0...|RE` is no longer driven through `cmd_q[45]` or `packed_remaining_q`.
+- Compare new WNS and maximum analyzed `system_clk` frequency against the previous -3.518 ns / 73.975 MHz report.
+- If the bottleneck moves, inspect the new top failing path before making more RTL changes.
+
+## 2026-07-23 - Removed Capture-Complete Comparator From Sample RAM Read Enable Path
+
+New STA symptom:
+
+- After adding explicit `read_req_i`, Efinity still reported Sample RAM RE endpoints as the worst `system_clk` setup endpoints.
+- The new failing startpoints moved to `capture_count_q[6]`, `capture_count_q[8]`, and `capture_count_q[10]`.
+- Reported timing was about -4.104 ns WNS and 70.902 MHz maximum analyzed `system_clk`.
+
+RTL trace:
+
+- The only direct RTL path from `capture_count_q` into a Sample RAM read request was the capture-completion branch:
+
+```verilog
+if (capture_count_q + {{SAMPLE_DEPTH_W{1'b0}}, 1'b1} >= target_count_w) begin
+    ...
+    memory_read_page_q   <= 1'b0;
+    memory_read_offset_q <= {PAGE_DEPTH_W{1'b0}};
+    ram_read_req_q       <= 1'b1;
+end
+```
+
+- This made the RAM read request depend on the capture-completion comparator.
+- That matched the STA startpoints: bits of `capture_count_q` were used by the wide add/compare that decided whether to prime the first read.
+
+Fix:
+
+- Removed the capture-completion writes to `memory_read_page_q`, `memory_read_offset_q`, and `ram_read_req_q`.
+- Legacy `CMD_READ` no longer depends on capture-completion pre-read.
+- Added two command FSM states:
+  - `CMD_READ_WAIT0`
+  - `CMD_READ_WAIT1`
+- `CMD_READ` now issues its own RAM read for `read_ptr_q`, waits for the synchronous RAM output, then queues the `RESP_SAMPLE` packet.
+- Bulk readout behavior is unchanged; it already had explicit prefetch/sample-valid staging.
+
+Expected timing impact:
+
+- The capture-completion add/compare still drives capture stop/status registers, but it no longer drives Sample RAM RE.
+- The `capture_count_q -> sample_mem*.RE` endpoint path should disappear.
+- Remaining Sample RAM RE paths, if any, should start from readout control registers such as `ram_read_req_q`, `readout_*`, or packed readout registers rather than `capture_count_q`.
+
+Verification:
+
+- App-only bulk read test:
+
+```text
+PASS sent=20 samples=16
+```
+
+- Legacy per-sample read test:
+
+```text
+PASS legacy_samples=2
+```
+
+- Top-level response bridge test:
+
+```text
+PASS rx_sent=20 rx_samples=16
+```
+
+- Active Efinity RTL set still elaborates locally with `iverilog`.
+
+Required Efinity validation:
+
+- Rebuild and rerun final STA.
+- Check specifically whether paths from `capture_count_q[*]` still end at `u_sample_ram/sample_mem*.RE`.
+- If the bottleneck moves, inspect the new startpoint/endpoint before changing unrelated logic.
+
 ## Open Issues
 
 - Full 100 MHz timing closure should be rerun after the immediate-only modularization and top-level clock move.

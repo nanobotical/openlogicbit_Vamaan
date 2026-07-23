@@ -22,6 +22,7 @@ module openlogicbit_sample_ram
     input      [PAGE_DEPTH_W-1:0]   write_offset_i,
     input      [NUM_CHANNELS-1:0]   write_sample_i,
 
+    input                           read_req_i,
     input                           read_page_i,
     input      [PAGE_DEPTH_W-1:0]   read_offset_i,
     output reg [NUM_CHANNELS-1:0]   read_sample_o
@@ -60,10 +61,13 @@ begin
         write_offset_q <= write_offset_i;
         write_sample_q <= write_sample_i;
 
-        if (read_page_i)
-            read_sample_o <= sample_mem1[read_offset_i];
-        else
-            read_sample_o <= sample_mem0[read_offset_i];
+        if (read_req_i)
+        begin
+            if (read_page_i)
+                read_sample_o <= sample_mem1[read_offset_i];
+            else
+                read_sample_o <= sample_mem0[read_offset_i];
+        end
     end
 end
 
