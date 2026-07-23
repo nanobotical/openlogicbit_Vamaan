@@ -8,6 +8,7 @@ module rah_decoder #(
 ) (
     /* rah raw input variables */
     input                                   clk,
+    input                                   rst,
 
     input [DATA_WIDTH-1:0]                  mipi_data,
     input                                   mipi_rx_valid,
@@ -47,7 +48,7 @@ genvar i;
 generate
     for (i = 0; i < TOTAL_APPS; i = i + 1) begin: FIFO_BLOCKS
         async_fifo ff (
-            .a_rst_i        (1'b0),
+            .a_rst_i        (rst),
             .wr_clk_i       (clk),
             .wr_en_i        (fifo_we[i]),
             .wdata          (wdata),
@@ -68,13 +69,26 @@ wire [SEQUENCE_ID_WIDTH-1:0] next_sequence_id;
 assign next_sequence_id = (sequence_id == 8'hFF) ? 0 : sequence_id + 1;
 
 always @(posedge clk) begin
-    valid <= mipi_rx_valid;
+    if (rst)
+        valid <= 1'b0;
+    else
+        valid <= mipi_rx_valid;
 end
 
 
 /* state machine */
 always @(posedge clk) begin
-    if (valid) begin
+    if (rst) begin
+        state <= IDLE;
+        packet_length <= {DATA_LEN_WIDTH{1'b0}};
+        app_id <= {APP_ID_WIDTH{1'b0}};
+        error_reg <= {TOTAL_APPS{1'b0}};
+        fifo_we <= {TOTAL_APPS{1'b0}};
+        wdata <= {DATA_WIDTH{1'b0}};
+        sequence_id <= {SEQUENCE_ID_WIDTH{1'b1}};
+        take_new_sequence_id <= 1'b1;
+        end_of_packet <= 1'b0;
+    end else if (valid) begin
         case (state)
             /* wait for the start of frame to be received */
             IDLE: begin

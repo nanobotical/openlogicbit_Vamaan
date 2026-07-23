@@ -3,6 +3,8 @@
 module top (
 /* Clocks of MIPI TX and RX parallel interfaces */
     input                       rx_pixel_clk,
+    input                       mipi_rx_cal_clk,
+    input                       system_clk,
     input                       tx_pixel_clk,
     input                       tx_vga_clk,
 
@@ -43,10 +45,9 @@ module top (
     
 /* Connections to the GPIOs */
     input                       uart_rx_pin,
-    output                      uart_tx_pin,
+    output                      uart_tx_pin
 
-/* Logic analyzer inputs */
-    input [7:0]                 logic_i
+/* Internal-counter logic analyzer test has no external analyzer inputs. */
 );
 
 parameter RAH_PACKET_WIDTH = 48;
@@ -70,6 +71,11 @@ wire [TOTAL_APPS-1:0] data_queue_almost_empty;
 wire [TOTAL_APPS-1:0] rd_error;
 
 wire [(TOTAL_APPS*RAH_PACKET_WIDTH)-1:0] rd_data;
+reg [7:0] openlogicbit_rx_reset_sr = 8'hff;
+reg [7:0] openlogicbit_tx_reset_sr = 8'hff;
+
+wire openlogicbit_rx_reset_w = |openlogicbit_rx_reset_sr;
+wire openlogicbit_tx_reset_w = |openlogicbit_tx_reset_sr;
 
 wire [RAH_PACKET_WIDTH-1:0] aligned_data;
 wire end_of_packet;
@@ -94,6 +100,7 @@ rah_decoder #(
 ) rd (
     /* rah raw input variables */
     .clk                        (rx_pixel_clk),
+    .rst                        (openlogicbit_rx_reset_w),
 
     .mipi_data                  (aligned_data),
     .mipi_rx_valid              (my_mipi_rx_VALID),
@@ -149,6 +156,56 @@ wire [RAH_PACKET_WIDTH-1:0] mipi_out_data;
 wire hsync;
 wire vsync;
 
+localparam OLB_TEST_SAMPLE_DEPTH = 65536;
+localparam OLB_TEST_SAMPLE_DEPTH_W = 16;
+localparam OLB_CMD_IDLE  = 2'd0;
+localparam OLB_CMD_WAIT0 = 2'd1;
+localparam OLB_CMD_WAIT1 = 2'd2;
+localparam OLB_CMD_WRITE = 2'd3;
+
+reg openlogicbit_request_data = 1'b0;
+reg [1:0] openlogicbit_cmd_bridge_state = OLB_CMD_IDLE;
+wire openlogicbit_app_request_data;
+reg [RAH_PACKET_WIDTH-1:0] openlogicbit_app_cmd_frame = {RAH_PACKET_WIDTH{1'b0}};
+reg openlogicbit_app_cmd_valid = 1'b0;
+reg [RAH_PACKET_WIDTH-1:0] openlogicbit_cmd_rx_payload = {RAH_PACKET_WIDTH{1'b0}};
+reg openlogicbit_cmd_req_rx = 1'b0;
+reg [2:0] openlogicbit_cmd_ack_rx_sync = 3'b000;
+reg [2:0] openlogicbit_cmd_req_sys_sync = 3'b000;
+reg openlogicbit_cmd_req_sys_seen = 1'b0;
+reg openlogicbit_cmd_ack_sys = 1'b0;
+wire openlogicbit_cmd_pending_rx =
+    openlogicbit_cmd_req_rx ^ openlogicbit_cmd_ack_rx_sync[2];
+
+wire [RAH_PACKET_WIDTH-1:0] openlogicbit_resp_frame;
+wire openlogicbit_send_data;
+wire openlogicbit_resp_fifo_backpressure;
+wire openlogicbit_rah_fifo_backpressure;
+reg openlogicbit_resp_send = 1'b0;
+reg [RAH_PACKET_WIDTH-1:0] openlogicbit_resp_to_rah = {RAH_PACKET_WIDTH{1'b0}};
+reg [RAH_PACKET_WIDTH-1:0] openlogicbit_resp_sys_payload = {RAH_PACKET_WIDTH{1'b0}};
+reg [RAH_PACKET_WIDTH-1:0] openlogicbit_resp_rx_payload = {RAH_PACKET_WIDTH{1'b0}};
+reg openlogicbit_resp_req_sys = 1'b0;
+reg [2:0] openlogicbit_resp_ack_sys_sync = 3'b000;
+reg [2:0] openlogicbit_resp_req_rx_sync = 3'b000;
+reg openlogicbit_resp_req_rx_seen = 1'b0;
+reg openlogicbit_resp_ack_rx = 1'b0;
+reg openlogicbit_resp_rx_valid = 1'b0;
+wire openlogicbit_resp_pending_sys =
+    openlogicbit_resp_req_sys ^ openlogicbit_resp_ack_sys_sync[2];
+reg counter_tick_q = 1'b0;
+reg [7:0] internal_counter_q = 8'd0;
+reg [7:0] openlogicbit_sys_reset_sr = 8'hff;
+
+wire openlogicbit_sys_reset_w = |openlogicbit_sys_reset_sr;
+
+assign openlogicbit_resp_fifo_backpressure =
+    openlogicbit_resp_pending_sys | openlogicbit_send_data;
+assign openlogicbit_rah_fifo_backpressure =
+    wr_fifo_full[`OPENLOGICBIT] |
+    wr_almost_fifo_full[`OPENLOGICBIT] |
+    wr_prog_fifo_full[`OPENLOGICBIT];
+
 rah_encoder #(
     .TOTAL_APPS(TOTAL_APPS),
     .WIDTH(ACTIVE_VID_WIDTH),
@@ -156,6 +213,7 @@ rah_encoder #(
     .DATA_WIDTH(RAH_PACKET_WIDTH)
 ) re (
     .clk                    (tx_pixel_clk),
+    .rst                    (openlogicbit_tx_reset_w),
     .vid_gen_clk            (vid_gen_clk),
 
     .send_data              (write_apps_data),
@@ -173,20 +231,172 @@ rah_encoder #(
     .vsync_patgen           (vsync)
 );
 
+always @(posedge rx_pixel_clk)
+begin
+    openlogicbit_rx_reset_sr <= {openlogicbit_rx_reset_sr[6:0], 1'b0};
+    openlogicbit_cmd_ack_rx_sync <= {
+        openlogicbit_cmd_ack_rx_sync[1:0],
+        openlogicbit_cmd_ack_sys
+    };
+    openlogicbit_resp_req_rx_sync <= {
+        openlogicbit_resp_req_rx_sync[1:0],
+        openlogicbit_resp_req_sys
+    };
+
+    if (openlogicbit_rx_reset_w)
+    begin
+        openlogicbit_request_data      <= 1'b0;
+        openlogicbit_cmd_bridge_state  <= OLB_CMD_IDLE;
+        openlogicbit_cmd_rx_payload    <= {RAH_PACKET_WIDTH{1'b0}};
+        openlogicbit_cmd_req_rx        <= 1'b0;
+        openlogicbit_cmd_ack_rx_sync   <= 3'b000;
+        openlogicbit_resp_req_rx_sync  <= 3'b000;
+        openlogicbit_resp_req_rx_seen  <= 1'b0;
+        openlogicbit_resp_ack_rx       <= 1'b0;
+        openlogicbit_resp_rx_valid     <= 1'b0;
+        openlogicbit_resp_rx_payload   <= {RAH_PACKET_WIDTH{1'b0}};
+        openlogicbit_resp_send         <= 1'b0;
+        openlogicbit_resp_to_rah       <= {RAH_PACKET_WIDTH{1'b0}};
+    end
+    else
+    begin
+        openlogicbit_request_data <= 1'b0;
+        openlogicbit_resp_send    <= 1'b0;
+
+        if (openlogicbit_resp_req_rx_sync[2] != openlogicbit_resp_req_rx_seen &&
+            !openlogicbit_resp_rx_valid)
+        begin
+            openlogicbit_resp_rx_payload  <= openlogicbit_resp_sys_payload;
+            openlogicbit_resp_rx_valid    <= 1'b1;
+            openlogicbit_resp_req_rx_seen <= openlogicbit_resp_req_rx_sync[2];
+        end
+
+        if (openlogicbit_resp_rx_valid && !openlogicbit_rah_fifo_backpressure)
+        begin
+            openlogicbit_resp_to_rah  <= openlogicbit_resp_rx_payload;
+            openlogicbit_resp_send    <= 1'b1;
+            openlogicbit_resp_rx_valid <= 1'b0;
+            openlogicbit_resp_ack_rx  <= openlogicbit_resp_req_rx_seen;
+        end
+
+        case (openlogicbit_cmd_bridge_state)
+        OLB_CMD_IDLE:
+        begin
+            if (!data_queue_empty[`OPENLOGICBIT] && !openlogicbit_cmd_pending_rx)
+            begin
+                openlogicbit_request_data     <= 1'b1;
+                openlogicbit_cmd_bridge_state <= OLB_CMD_WAIT0;
+            end
+        end
+
+        OLB_CMD_WAIT0:
+            openlogicbit_cmd_bridge_state <= OLB_CMD_WAIT1;
+
+        OLB_CMD_WAIT1:
+            openlogicbit_cmd_bridge_state <= OLB_CMD_WRITE;
+
+        OLB_CMD_WRITE:
+        begin
+            openlogicbit_cmd_rx_payload   <= `GET_DATA_RAH(`OPENLOGICBIT);
+            openlogicbit_cmd_req_rx       <= ~openlogicbit_cmd_req_rx;
+            openlogicbit_cmd_bridge_state <= OLB_CMD_IDLE;
+        end
+
+        default:
+            openlogicbit_cmd_bridge_state <= OLB_CMD_IDLE;
+        endcase
+    end
+end
+
+assign request_data[`OPENLOGICBIT] = openlogicbit_request_data;
+
+always @(posedge tx_pixel_clk)
+begin
+    openlogicbit_tx_reset_sr <= {openlogicbit_tx_reset_sr[6:0], 1'b0};
+end
+
+always @(posedge system_clk)
+begin
+    openlogicbit_sys_reset_sr <= {openlogicbit_sys_reset_sr[6:0], 1'b0};
+
+    if (openlogicbit_sys_reset_w)
+    begin
+        counter_tick_q      <= 1'b0;
+        internal_counter_q  <= 8'd0;
+    end
+    else
+    begin
+        counter_tick_q <= ~counter_tick_q;
+        if (counter_tick_q)
+            internal_counter_q <= internal_counter_q + 8'd1;
+    end
+end
+
+always @(posedge system_clk)
+begin
+    openlogicbit_cmd_req_sys_sync <= {
+        openlogicbit_cmd_req_sys_sync[1:0],
+        openlogicbit_cmd_req_rx
+    };
+    openlogicbit_resp_ack_sys_sync <= {
+        openlogicbit_resp_ack_sys_sync[1:0],
+        openlogicbit_resp_ack_rx
+    };
+
+    if (openlogicbit_sys_reset_w)
+    begin
+        openlogicbit_cmd_req_sys_sync  <= 3'b000;
+        openlogicbit_cmd_req_sys_seen  <= 1'b0;
+        openlogicbit_cmd_ack_sys       <= 1'b0;
+        openlogicbit_app_cmd_frame     <= {RAH_PACKET_WIDTH{1'b0}};
+        openlogicbit_app_cmd_valid     <= 1'b0;
+        openlogicbit_resp_ack_sys_sync <= 3'b000;
+        openlogicbit_resp_sys_payload  <= {RAH_PACKET_WIDTH{1'b0}};
+        openlogicbit_resp_req_sys      <= 1'b0;
+    end
+    else
+    begin
+        if (openlogicbit_cmd_req_sys_sync[2] != openlogicbit_cmd_req_sys_seen &&
+            !openlogicbit_app_cmd_valid)
+        begin
+            openlogicbit_app_cmd_frame    <= openlogicbit_cmd_rx_payload;
+            openlogicbit_app_cmd_valid    <= 1'b1;
+            openlogicbit_cmd_req_sys_seen <= openlogicbit_cmd_req_sys_sync[2];
+        end
+
+        if (openlogicbit_app_request_data && openlogicbit_app_cmd_valid)
+        begin
+            openlogicbit_app_cmd_valid <= 1'b0;
+            openlogicbit_cmd_ack_sys   <= openlogicbit_cmd_req_sys_seen;
+        end
+
+        if (openlogicbit_send_data && !openlogicbit_resp_pending_sys)
+        begin
+            openlogicbit_resp_sys_payload <= openlogicbit_resp_frame;
+            openlogicbit_resp_req_sys     <= ~openlogicbit_resp_req_sys;
+        end
+    end
+end
+
 openlogicbit_rah_app #(
-    .RAH_PACKET_WIDTH(RAH_PACKET_WIDTH)
+    .RAH_PACKET_WIDTH(RAH_PACKET_WIDTH),
+    .SAMPLE_DEPTH(OLB_TEST_SAMPLE_DEPTH),
+    .SAMPLE_DEPTH_W(OLB_TEST_SAMPLE_DEPTH_W)
 ) u_openlogicbit (
-    .clk                    (rx_pixel_clk),
-    .rst                    (1'b0),
-    .data_queue_empty       (data_queue_empty[`OPENLOGICBIT]),
-    .data_queue_almost_empty(data_queue_almost_empty[`OPENLOGICBIT]),
-    .data_frame             (`GET_DATA_RAH(`OPENLOGICBIT)),
-    .request_data           (request_data[`OPENLOGICBIT]),
-    .wr_fifo_full           (wr_fifo_full[`OPENLOGICBIT]),
-    .resp_frame             (`SET_DATA_RAH(`OPENLOGICBIT)),
-    .send_data              (write_apps_data[`OPENLOGICBIT]),
-    .sample_i               (logic_i)
+    .clk                    (system_clk),
+    .rst                    (openlogicbit_sys_reset_w),
+    .data_queue_empty       (!openlogicbit_app_cmd_valid),
+    .data_queue_almost_empty(!openlogicbit_app_cmd_valid),
+    .data_frame             (openlogicbit_app_cmd_frame),
+    .request_data           (openlogicbit_app_request_data),
+    .wr_fifo_full           (openlogicbit_resp_fifo_backpressure),
+    .resp_frame             (openlogicbit_resp_frame),
+    .send_data              (openlogicbit_send_data),
+    .sample_i               (internal_counter_q)
 );
+
+assign `SET_DATA_RAH(`OPENLOGICBIT) = openlogicbit_resp_to_rah;
+assign write_apps_data[`OPENLOGICBIT] = openlogicbit_resp_send;
 
 assign my_mipi_tx_DPHY_RSTN = 1'b1;
 assign my_mipi_tx_RSTN = 1'b1;

@@ -21,6 +21,7 @@ module rah_encoder #(
     parameter frontPorch_v = 3
 ) (
     input                                   clk,
+    input                                   rst,
     input                                   vid_gen_clk,
 
     input [TOTAL_APPS-1:0]                  send_data,
@@ -80,15 +81,8 @@ wire [(TOTAL_APPS*FIFO_ADD_WIDTH)-1:0] wr_count;
 
 assign rem_pixel_count = HALF_PIXELS - pixel_count;
 
-reg [FIFO_ADD_WIDTH-1:0] data_count;
-
-always @(*) begin
-    case (id)
-    8'd0: data_count = wr_count[0 +: FIFO_ADD_WIDTH];
-    8'd1: data_count = wr_count[FIFO_ADD_WIDTH +: FIFO_ADD_WIDTH];
-    default: data_count = {FIFO_ADD_WIDTH{1'b0}};
-    endcase
-end
+wire [FIFO_ADD_WIDTH-1:0] data_count;
+assign data_count = wr_count[id * FIFO_ADD_WIDTH +: FIFO_ADD_WIDTH];
 
 /* Video gen definition */
 wire valid_frame;
@@ -117,14 +111,19 @@ video_gen #(
 );
 
 always @(posedge clk) begin
-    active_frame <= pre_valid_h_patgen;
-    curr_active_frame <= active_frame;
-    prev_vsync <= vsync_patgen;
-
-    if (mipi_rst) begin
+    if (rst) begin
+        active_frame <= 1'b0;
+        curr_active_frame <= 1'b0;
+        prev_vsync <= 1'b1;
         frame_count <= 0;
     end else begin
-        if (prev_vsync & ~vsync_patgen) begin
+        active_frame <= pre_valid_h_patgen;
+        curr_active_frame <= active_frame;
+        prev_vsync <= vsync_patgen;
+
+        if (mipi_rst) begin
+            frame_count <= 0;
+        end else if (prev_vsync & ~vsync_patgen) begin
             frame_count <= frame_count + 1;
         end
     end
@@ -152,7 +151,7 @@ generate
 
 
         async_fifo middle_fifo (
-            .a_rst_i        (1'b0),
+            .a_rst_i        (rst),
             .wr_clk_i       (wr_clk),
             .wr_en_i        (send_data[i]),
             .wdata          (wr_data[i * DATA_WIDTH +: DATA_WIDTH]),
@@ -167,16 +166,23 @@ generate
         );
 
         always @(posedge clk) begin
-            delayed_rd_en <= rd_en;
-            wr_en <= delayed_rd_en;
-            middle_wr_data <= middle_rd_data;
+            if (rst) begin
+                delayed_rd_en <= 1'b0;
+                wr_en <= 1'b0;
+                middle_wr_data <= {DATA_WIDTH{1'b0}};
+                rd_en <= 1'b0;
+            end else begin
+                delayed_rd_en <= rd_en;
+                wr_en <= delayed_rd_en;
+                middle_wr_data <= middle_rd_data;
 
-            if (full_almost | (rd_en & q_almost_empty)) rd_en <= 0;
-            else if (~q_empty) rd_en <= 1;
+                if (full_almost | (rd_en & q_almost_empty)) rd_en <= 0;
+                else if (~q_empty) rd_en <= 1;
+            end
         end
 
         synchronous_fifo fe (
-            .a_rst_i        (1'b0),
+            .a_rst_i        (rst),
             .clk_i          (clk),
             .wr_en_i        (wr_en),
             .wdata          (middle_wr_data),
@@ -203,6 +209,18 @@ rrq #(
 );
 
 always @(posedge clk) begin
+    if (rst) begin
+        state <= IDLE;
+        frame_data <= {DATA_WIDTH{1'b0}};
+        fifo_re <= {TOTAL_APPS{1'b0}};
+        read_done <= 1'b0;
+        cnt <= {FIFO_ADD_WIDTH{1'b0}};
+        data_len <= {DATA_LEN_WIDTH{1'b0}};
+        app_id <= {APP_ID_WIDTH{1'b0}};
+        pixel_count <= 32'd0;
+        is_busy <= 1'b0;
+        mipi_rst <= 1'b1;
+    end else begin
     case (state)
         IDLE: begin
             if (data_present & (data_count > 0)) begin
@@ -242,7 +260,7 @@ always @(posedge clk) begin
             if (curr_active_frame) begin
                 frame_data <= SOF;
                 state <= SEND_METADATA;
-                cnt <= data_len;
+                cnt <= data_len[FIFO_ADD_WIDTH-1:0];
                 pixel_count <= pixel_count + 1;
             end else begin
                 frame_data <= 0;
@@ -269,7 +287,7 @@ always @(posedge clk) begin
             if (curr_active_frame) begin
                 frame_data <= rd_data[app_id * DATA_WIDTH +: DATA_WIDTH];
                 pixel_count <= pixel_count + 1;
-                cnt <= cnt - 1;
+                cnt <= cnt - {{(FIFO_ADD_WIDTH-1){1'b0}}, 1'b1};
 
                 if (cnt <= 1) begin
                     state <= SEND_EOF;
@@ -346,6 +364,7 @@ always @(posedge clk) begin
             state <= IDLE;
         end
     endcase
+    end
 end
 
 generate

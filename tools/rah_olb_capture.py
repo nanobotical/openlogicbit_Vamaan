@@ -232,8 +232,12 @@ def timeout_hint(app_id: int, phase: str) -> str:
         f"RAH read timed out for app_id={app_id}. The outgoing packet was accepted, "
         "but no response packet arrived from that FPGA app. Check the app id and "
         "FPGA-side RAH app wiring. If this happens immediately after programming, "
-        "stop rah.service before bitman, restart it after programming, wait a few "
-        "seconds, then retry with --verbose."
+        "stop rah.service before bitman, wait 60 seconds after programming, restart "
+        "rah.service, then retry with --verbose or --startup-delay 60. If RAH "
+        "previously worked, disconnect "
+        "unused external adapters or externally powered signal sources and retest; "
+        "an FTDI adapter or leaking/shared external ground can also make app reads "
+        "time out."
     )
 
 
@@ -282,6 +286,14 @@ def transact(
         if verbose:
             print(f"RAH response app={app_id} data={response.hex()}", file=sys.stderr)
         if response[0] == RESP_ERROR:
+            if expected_response is not None and response[1] != command:
+                if verbose:
+                    print(
+                        f"discarding stale error for cmd 0x{response[1]:02x} while "
+                        f"waiting for cmd 0x{command:02x}",
+                        file=sys.stderr,
+                    )
+                continue
             if allow_error:
                 return response
             raise RuntimeError(
@@ -319,7 +331,7 @@ def drain_stale_responses(
     rah: RahClient,
     app_id: int,
     read_timeout_s: float = 0.05,
-    max_packets: int = 64,
+    max_packets: int = 1024,
     verbose: bool = False,
 ) -> int:
     drained = 0
@@ -358,6 +370,25 @@ def wait_done(rah: RahClient, app_id: int, timeout_s: float, rah_timeout_s: floa
         if time.monotonic() > deadline:
             raise TimeoutError(f"capture did not complete within {timeout_s:.1f}s")
         time.sleep(0.01)
+
+
+def read_status_value(
+    rah: RahClient,
+    app_id: int,
+    selector: int,
+    rah_timeout_s: float,
+    verbose: bool,
+) -> tuple[int, int]:
+    status = transact(
+        rah,
+        app_id,
+        CMD_STATUS,
+        arg=selector,
+        timeout_s=rah_timeout_s,
+        verbose=verbose,
+        expected_response=RESP_STATUS,
+    )
+    return status[1], be32(status)
 
 
 def read_samples(rah: RahClient, app_id: int, count: int, rah_timeout_s: float, verbose: bool) -> list[int]:
@@ -480,59 +511,17 @@ def read_samples_bulk(
 
 def build_trigger_config(args: argparse.Namespace, channels: int, sample_count: int) -> tuple[int, int, int, int, int]:
     mode = TRIGGER_MODES[args.trigger_mode]
-    if args.continuous and (
-        mode != TRIGGER_MODES["immediate"] or args.pre_samples or args.post_samples is not None
+    if (
+        mode != TRIGGER_MODES["immediate"]
+        or args.trigger_channel is not None
+        or args.trigger_mask is not None
+        or args.trigger_value is not None
+        or args.pre_samples
+        or args.post_samples is not None
     ):
-        raise SystemExit("trigger/pre/post capture is currently supported for one-shot mode only")
+        raise SystemExit("this FPGA build supports immediate capture only; trigger/pre/post capture is disabled")
 
-    if mode == TRIGGER_MODES["immediate"]:
-        if args.pre_samples:
-            raise SystemExit("--pre-samples requires a non-immediate --trigger-mode")
-        if args.post_samples is not None:
-            raise SystemExit("--post-samples requires a non-immediate --trigger-mode")
-        return mode, 0x01, 0x01, 0, max(sample_count - 1, 0)
-
-    if args.trigger_channel is not None:
-        if args.trigger_channel < 0 or args.trigger_channel >= channels:
-            raise SystemExit(f"--trigger-channel must be between 0 and {channels - 1}")
-        channel_mask = 1 << args.trigger_channel
-        if args.trigger_mask is not None and args.trigger_mask != channel_mask:
-            raise SystemExit("--trigger-channel and --trigger-mask select different inputs")
-        mask = channel_mask
-    else:
-        mask = 0x01 if args.trigger_mask is None else args.trigger_mask
-
-    if mask <= 0 or mask >= (1 << channels):
-        raise SystemExit(f"--trigger-mask must select at least one of the {channels} channels")
-
-    if mode == TRIGGER_MODES["high"]:
-        value = mask
-    elif mode in (TRIGGER_MODES["low"], TRIGGER_MODES["rising"], TRIGGER_MODES["falling"]):
-        value = 0
-    else:
-        value = 0 if args.trigger_value is None else args.trigger_value
-
-    if value >= (1 << channels):
-        raise SystemExit(f"--trigger-value must fit in {channels} channels")
-
-    pre_samples = args.pre_samples
-    if pre_samples < 0:
-        raise SystemExit("--pre-samples must be non-negative")
-    if pre_samples >= sample_count:
-        raise SystemExit("--pre-samples must be less than the requested one-shot sample count")
-
-    if args.post_samples is None:
-        post_samples = sample_count - pre_samples - 1
-    else:
-        post_samples = args.post_samples
-    if post_samples < 0:
-        raise SystemExit("--post-samples must be non-negative")
-
-    total = pre_samples + 1 + post_samples
-    if total <= 0 or total > sample_count:
-        raise SystemExit("pre-samples + trigger sample + post-samples must fit in --samples")
-
-    return mode, mask & 0xFF, value & 0xFF, pre_samples, post_samples
+    return mode, 0x01, 0x01, 0, max(sample_count - 1, 0)
 
 
 def read_continuous_page(
@@ -840,11 +829,9 @@ def main() -> int:
     )
     parser.add_argument(
         "--trigger-mode",
-        choices=tuple(TRIGGER_MODES),
+        choices=("immediate",),
         default="immediate",
-        help=(
-            "one-shot trigger mode: immediate, rising, falling, high, low, or value"
-        ),
+        help="one-shot trigger mode; this FPGA build supports immediate only",
     )
     parser.add_argument(
         "--trigger-channel",
@@ -897,10 +884,21 @@ def main() -> int:
         help="continue to CMD_INFO if startup CMD_RESET times out",
     )
     parser.add_argument(
+        "--debug-status",
+        action="store_true",
+        help="print extra FPGA status counters after capture completion",
+    )
+    parser.add_argument(
         "--drain-timeout",
         type=float,
         default=0.05,
         help="seconds to wait for stale app responses during startup drain",
+    )
+    parser.add_argument(
+        "--drain-max-packets",
+        type=int,
+        default=1024,
+        help="maximum stale app response packets to discard during startup drain",
     )
     parser.add_argument(
         "--dry-run",
@@ -955,6 +953,7 @@ def main() -> int:
         rah,
         args.app_id,
         read_timeout_s=args.drain_timeout,
+        max_packets=args.drain_max_packets,
         verbose=args.verbose,
     )
     if drained:
@@ -1000,6 +999,13 @@ def main() -> int:
     channels = info[1]
     max_depth = be32(info)
     sample_count = max_depth if args.samples == 0 else min(args.samples, max_depth)
+    if args.samples and args.samples > max_depth:
+        print(
+            f"WARNING: requested {args.samples} samples but FPGA max depth is "
+            f"{max_depth}; clamping capture to {sample_count} samples",
+            file=sys.stderr,
+            flush=True,
+        )
     trigger_mode, trigger_mask, trigger_value, pre_samples, post_samples = build_trigger_config(
         args,
         channels,
@@ -1130,6 +1136,27 @@ def main() -> int:
         f"{actual_rate:.0f} samples/s",
         file=sys.stderr,
     )
+    if args.debug_status:
+        flags, read_remaining = read_status_value(
+            rah,
+            args.app_id,
+            1,
+            args.rah_timeout,
+            args.verbose,
+        )
+        _, commands_seen = read_status_value(
+            rah,
+            args.app_id,
+            2,
+            args.rah_timeout,
+            args.verbose,
+        )
+        print(
+            f"debug status: flags=0x{flags:02x} read_remaining={read_remaining} "
+            f"commands_seen={commands_seen}",
+            file=sys.stderr,
+            flush=True,
+        )
 
     if args.read_mode == "legacy":
         samples = read_samples(rah, args.app_id, captured, args.rah_timeout, args.verbose)

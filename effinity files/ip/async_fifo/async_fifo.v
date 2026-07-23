@@ -61,10 +61,10 @@ input rd_clk_i,
 input wr_en_i,
 input rd_en_i,
 input [47:0] wdata,
-output [7:0] wr_datacount_o,
+output [8:0] wr_datacount_o,
 output rst_busy,
 output [47:0] rdata,
-output [7:0] rd_datacount_o,
+output [8:0] rd_datacount_o,
 input a_rst_i
 );
 `IP_MODULE_NAME(efx_fifo_top) #(

@@ -60,7 +60,7 @@ input clk_i,
 input wr_en_i,
 input rd_en_i,
 input [47:0] wdata,
-output [7:0] datacount_o,
+output [8:0] datacount_o,
 output rst_busy,
 output [47:0] rdata,
 input a_rst_i

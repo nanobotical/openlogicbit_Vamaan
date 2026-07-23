@@ -71,13 +71,6 @@ localparam ERR_NO_DATA    = 8'h03;
 localparam PAGE_DEPTH     = SAMPLE_DEPTH / 2;
 localparam PAGE_DEPTH_W   = SAMPLE_DEPTH_W - 1;
 
-localparam TRIG_IMMEDIATE = 3'd0;
-localparam TRIG_RISING    = 3'd1;
-localparam TRIG_FALLING   = 3'd2;
-localparam TRIG_HIGH      = 3'd3;
-localparam TRIG_LOW       = 3'd4;
-localparam TRIG_VALUE     = 3'd5;
-
 localparam CMD_IDLE       = 3'd0;
 localparam CMD_WAIT0      = 3'd1;
 localparam CMD_WAIT1      = 3'd2;
@@ -89,7 +82,9 @@ reg [RAH_PACKET_WIDTH-1:0] cmd_q;
 
 reg [31:0] sample_div_q;
 reg [31:0] div_count_q;
-reg [31:0] requested_samples_q;
+reg sample_every_clock_q;
+reg sample_tick_q;
+reg [SAMPLE_DEPTH_W:0] requested_target_q;
 reg [SAMPLE_DEPTH_W:0] capture_count_q;
 reg [SAMPLE_DEPTH_W:0] read_remaining_q;
 reg [SAMPLE_DEPTH_W:0] readout_remaining_q;
@@ -103,8 +98,6 @@ reg overflow_q;
 reg readout_active_q;
 reg readout_prefetch_valid_q;
 reg readout_sample_valid_q;
-reg trigger_seen_q;
-reg sample_prev_valid_q;
 
 reg [RAH_PACKET_WIDTH-1:0] ctrl_frame_q;
 reg ctrl_valid_q;
@@ -119,16 +112,9 @@ reg [31:0] output_stall_count_q;
 reg [31:0] completed_page_count_q;
 reg [31:0] streamed_page_count_q;
 reg [31:0] dropped_page_count_q;
-
-reg [2:0] trigger_mode_q;
-reg [NUM_CHANNELS-1:0] trigger_mask_q;
-reg [NUM_CHANNELS-1:0] trigger_value_q;
-reg [31:0] pre_samples_q;
-reg [31:0] post_samples_q;
-reg [NUM_CHANNELS-1:0] sample_prev_q;
-reg [SAMPLE_DEPTH_W-1:0] trigger_read_start_q;
-reg [SAMPLE_DEPTH_W:0] trigger_pre_count_q;
-reg [SAMPLE_DEPTH_W:0] post_count_q;
+reg [31:0] dropped_sample_count_q;
+reg [31:0] current_stall_samples_q;
+reg [31:0] max_stall_samples_q;
 
 reg continuous_mode_q;
 reg capture_paused_q;
@@ -152,33 +138,25 @@ reg [31:0] packed_remaining_q;
 reg [2:0] packed_fill_count_q;
 reg [31:0] packed_payload_q;
 
-reg [NUM_CHANNELS-1:0] sample_mem0 [0:PAGE_DEPTH-1];
-reg [NUM_CHANNELS-1:0] sample_mem1 [0:PAGE_DEPTH-1];
 reg memory_read_page_q;
 reg [PAGE_DEPTH_W-1:0] memory_read_offset_q;
-reg [NUM_CHANNELS-1:0] memory_read_sample_q;
+wire [NUM_CHANNELS-1:0] memory_read_sample_w;
+reg [NUM_CHANNELS-1:0] sample_stage_q;
+reg ram_write_req_q;
+reg ram_write_page_q;
+reg [PAGE_DEPTH_W-1:0] ram_write_offset_q;
+reg [NUM_CHANNELS-1:0] ram_write_sample_q;
 
 wire [7:0]  cmd_w     = cmd_q[47:40];
 wire [7:0]  arg_w     = cmd_q[39:32];
 wire [31:0] value_w   = cmd_q[31:0];
 wire [31:0] depth_w   = SAMPLE_DEPTH[31:0];
-wire [31:0] max_pre_w = SAMPLE_DEPTH[31:0] - 32'd1;
-wire [31:0] target_w  = (requested_samples_q == 32'd0 || requested_samples_q > depth_w) ?
-                         depth_w : requested_samples_q;
-wire [31:0] pre_target_32_w = (pre_samples_q > max_pre_w) ? max_pre_w : pre_samples_q;
-wire [31:0] post_target_32_w = (post_samples_q > max_pre_w) ? max_pre_w : post_samples_q;
-wire [SAMPLE_DEPTH_W:0] pre_target_w = pre_target_32_w[SAMPLE_DEPTH_W:0];
-wire [SAMPLE_DEPTH_W:0] post_target_w = post_target_32_w[SAMPLE_DEPTH_W:0];
-wire [SAMPLE_DEPTH_W:0] trigger_pre_available_w =
-    (capture_count_q > pre_target_w) ? pre_target_w : capture_count_q;
-wire [SAMPLE_DEPTH_W-1:0] trigger_read_start_w =
-    write_ptr_q - trigger_pre_available_w[SAMPLE_DEPTH_W-1:0];
-wire [SAMPLE_DEPTH_W:0] post_count_next_w =
-    post_count_q + {{SAMPLE_DEPTH_W{1'b0}}, 1'b1};
-wire [SAMPLE_DEPTH_W:0] trigger_total_at_trigger_w =
-    trigger_pre_available_w + {{SAMPLE_DEPTH_W{1'b0}}, 1'b1};
-wire [SAMPLE_DEPTH_W:0] trigger_total_after_post_w =
-    trigger_pre_count_q + {{SAMPLE_DEPTH_W{1'b0}}, 1'b1} + post_count_next_w;
+wire [SAMPLE_DEPTH_W:0] requested_value_target_w =
+    (value_w == 32'd0 || value_w > depth_w) ? SAMPLE_DEPTH[SAMPLE_DEPTH_W:0] :
+                                               value_w[SAMPLE_DEPTH_W:0];
+wire [SAMPLE_DEPTH_W:0] target_count_w = requested_target_q;
+wire [31:0] target_32_w = {{(32-SAMPLE_DEPTH_W-1){1'b0}}, requested_target_q};
+wire [31:0] current_stall_next_w = current_stall_samples_q + 32'd1;
 wire [31:0] capture_count_32_w = {{(32-SAMPLE_DEPTH_W-1){1'b0}}, capture_count_q};
 wire [31:0] read_remaining_32_w = {{(32-SAMPLE_DEPTH_W-1){1'b0}}, read_remaining_q};
 wire [31:0] readout_target_32_w = (value_w == 32'd0 || value_w > read_remaining_32_w) ?
@@ -186,7 +164,6 @@ wire [31:0] readout_target_32_w = (value_w == 32'd0 || value_w > read_remaining_
 wire [SAMPLE_DEPTH_W:0] readout_target_w = readout_target_32_w[SAMPLE_DEPTH_W:0];
 wire [SAMPLE_DEPTH_W-1:0] read_ptr_next_w =
     read_ptr_q + {{(SAMPLE_DEPTH_W-1){1'b0}}, 1'b1};
-wire capture_tick_w = capture_active_q && (div_count_q == 32'd0);
 wire ctrl_drain_w = ctrl_valid_q && !wr_fifo_full;
 wire ctrl_ready_w = !ctrl_valid_q || ctrl_drain_w;
 wire stream_drain_w = !ctrl_valid_q && stream_valid_q && !wr_fifo_full;
@@ -211,29 +188,13 @@ wire next_write_page_busy_w = page_ready_q[next_write_page_w] ||
                               (packed_readout_active_q && packed_page_q == next_write_page_w);
 wire [PAGE_DEPTH_W-1:0] packed_next_offset_w =
     packed_read_offset_q + {{(PAGE_DEPTH_W-1){1'b0}}, 1'b1};
-wire capture_write_valid_w = capture_tick_w &&
+wire capture_write_valid_w = capture_active_q && sample_tick_q &&
                              (!continuous_mode_q || (!capture_paused_q && !page_wait_q));
 wire capture_write_page_w = continuous_mode_q ? write_page_q : write_ptr_q[SAMPLE_DEPTH_W-1];
 wire [PAGE_DEPTH_W-1:0] capture_write_offset_w =
     continuous_mode_q ? page_write_offset_q : write_ptr_q[PAGE_DEPTH_W-1:0];
 wire packed_can_fetch_w = packed_readout_active_q && !packed_send_pending_q &&
                           packed_remaining_q != 32'd0;
-wire trigger_mask_any_w = trigger_mask_q != {NUM_CHANNELS{1'b0}};
-wire trigger_rising_w = sample_prev_valid_q &&
-                        |((~sample_prev_q) & sample_i & trigger_mask_q);
-wire trigger_falling_w = sample_prev_valid_q &&
-                         |(sample_prev_q & (~sample_i) & trigger_mask_q);
-wire trigger_high_w = ((sample_i & trigger_mask_q) == trigger_mask_q);
-wire trigger_low_w = ((sample_i & trigger_mask_q) == {NUM_CHANNELS{1'b0}});
-wire trigger_value_w = ((sample_i & trigger_mask_q) == (trigger_value_q & trigger_mask_q));
-wire trigger_armed_w = capture_count_q >= pre_target_w;
-wire trigger_match_w =
-    trigger_armed_w && trigger_mask_any_w &&
-    ((trigger_mode_q == TRIG_RISING  && trigger_rising_w) ||
-     (trigger_mode_q == TRIG_FALLING && trigger_falling_w) ||
-     (trigger_mode_q == TRIG_HIGH    && trigger_high_w) ||
-     (trigger_mode_q == TRIG_LOW     && trigger_low_w) ||
-     (trigger_mode_q == TRIG_VALUE   && trigger_value_w));
 
 function [31:0] status_value;
     input [7:0] selector;
@@ -252,6 +213,9 @@ begin
     8'd11:   status_value = continuous_sample_index_q;
     8'd12:   status_value = active_page_count_w;
     8'd13:   status_value = {31'b0, page_wait_q};
+    8'd14:   status_value = dropped_sample_count_q;
+    8'd15:   status_value = max_stall_samples_q;
+    8'd16:   status_value = current_stall_samples_q;
     default: status_value = capture_count_32_w;
     endcase
 end
@@ -273,24 +237,22 @@ begin
     readout_active_q    <= 1'b0;
     readout_prefetch_valid_q <= 1'b0;
     readout_sample_valid_q   <= 1'b0;
-    trigger_seen_q      <= 1'b0;
-    sample_prev_valid_q <= 1'b0;
     div_count_q         <= 32'd0;
+    sample_tick_q       <= 1'b0;
     capture_count_q     <= {(SAMPLE_DEPTH_W+1){1'b0}};
     read_remaining_q    <= {(SAMPLE_DEPTH_W+1){1'b0}};
     readout_remaining_q <= {(SAMPLE_DEPTH_W+1){1'b0}};
     write_ptr_q         <= {SAMPLE_DEPTH_W{1'b0}};
     read_ptr_q          <= {SAMPLE_DEPTH_W{1'b0}};
     read_index_q        <= 32'd0;
-    sample_prev_q       <= {NUM_CHANNELS{1'b0}};
-    trigger_read_start_q <= {SAMPLE_DEPTH_W{1'b0}};
-    trigger_pre_count_q <= {(SAMPLE_DEPTH_W+1){1'b0}};
-    post_count_q        <= {(SAMPLE_DEPTH_W+1){1'b0}};
     stream_frame_q      <= {RAH_PACKET_WIDTH{1'b0}};
     stream_valid_q      <= 1'b0;
     completed_page_count_q <= 32'd0;
     streamed_page_count_q  <= 32'd0;
     dropped_page_count_q   <= 32'd0;
+    dropped_sample_count_q <= 32'd0;
+    current_stall_samples_q <= 32'd0;
+    max_stall_samples_q    <= 32'd0;
     continuous_mode_q      <= 1'b0;
     capture_paused_q       <= 1'b0;
     page_wait_q            <= 1'b0;
@@ -313,19 +275,32 @@ begin
     packed_payload_q        <= 32'd0;
     memory_read_page_q      <= 1'b0;
     memory_read_offset_q    <= {PAGE_DEPTH_W{1'b0}};
-    memory_read_sample_q    <= {NUM_CHANNELS{1'b0}};
+    sample_stage_q          <= {NUM_CHANNELS{1'b0}};
+    ram_write_req_q         <= 1'b0;
+    ram_write_page_q        <= 1'b0;
+    ram_write_offset_q      <= {PAGE_DEPTH_W{1'b0}};
+    ram_write_sample_q      <= {NUM_CHANNELS{1'b0}};
 end
 endtask
 
-task reset_trigger_config;
-begin
-    trigger_mode_q  <= TRIG_IMMEDIATE;
-    trigger_mask_q  <= {{(NUM_CHANNELS-1){1'b0}}, 1'b1};
-    trigger_value_q <= {{(NUM_CHANNELS-1){1'b0}}, 1'b1};
-    pre_samples_q   <= 32'd0;
-    post_samples_q  <= SAMPLE_DEPTH[31:0] - 32'd1;
-end
-endtask
+openlogicbit_sample_ram
+#(
+    .NUM_CHANNELS(NUM_CHANNELS),
+    .PAGE_DEPTH(PAGE_DEPTH),
+    .PAGE_DEPTH_W(PAGE_DEPTH_W)
+)
+u_sample_ram
+(
+    .clk(clk),
+    .rst(rst),
+    .write_req_i(ram_write_req_q),
+    .write_page_i(ram_write_page_q),
+    .write_offset_i(ram_write_offset_q),
+    .write_sample_i(ram_write_sample_q),
+    .read_page_i(memory_read_page_q),
+    .read_offset_i(memory_read_offset_q),
+    .read_sample_o(memory_read_sample_w)
+);
 
 always @(posedge clk)
 begin
@@ -339,27 +314,25 @@ begin
         cmd_state_q         <= CMD_IDLE;
         cmd_q               <= {RAH_PACKET_WIDTH{1'b0}};
         sample_div_q        <= 32'd0;
-        requested_samples_q <= SAMPLE_DEPTH[31:0];
+        sample_every_clock_q <= 1'b1;
+        sample_tick_q       <= 1'b0;
+        requested_target_q  <= SAMPLE_DEPTH[SAMPLE_DEPTH_W:0];
         command_count_q     <= 32'd0;
         ctrl_sent_count_q   <= 32'd0;
         sample_sent_count_q <= 32'd0;
         response_drop_count_q <= 32'd0;
         output_stall_count_q  <= 32'd0;
-        reset_trigger_config();
         reset_app_state();
     end
     else
     begin
         send_data    <= 1'b0;
         request_data <= 1'b0;
+        ram_write_req_q <= 1'b0;
+        sample_stage_q <= sample_i;
 
         if ((ctrl_valid_q || stream_valid_q) && wr_fifo_full)
             output_stall_count_q <= output_stall_count_q + 32'd1;
-
-        if (memory_read_page_q)
-            memory_read_sample_q <= sample_mem1[memory_read_offset_q];
-        else
-            memory_read_sample_q <= sample_mem0[memory_read_offset_q];
 
         if (readout_prefetch_valid_q)
         begin
@@ -410,26 +383,33 @@ begin
 
         if (capture_write_valid_w)
         begin
-            if (capture_write_page_w)
-                sample_mem1[capture_write_offset_w] <= sample_i;
-            else
-                sample_mem0[capture_write_offset_w] <= sample_i;
+            ram_write_req_q    <= 1'b1;
+            ram_write_page_q   <= capture_write_page_w;
+            ram_write_offset_q <= capture_write_offset_w;
+            ram_write_sample_q <= sample_stage_q;
         end
 
         // Capture engine: independent from command polling and readout.
+        sample_tick_q <= 1'b0;
         if (capture_active_q)
         begin
-            if (div_count_q == 32'd0)
-                div_count_q <= sample_div_q;
+            if (sample_every_clock_q)
+                sample_tick_q <= 1'b1;
+            else if (div_count_q == 32'd0)
+            begin
+                div_count_q   <= sample_div_q;
+                sample_tick_q <= 1'b1;
+            end
             else
                 div_count_q <= div_count_q - 32'd1;
 
-            if (capture_tick_w)
+            if (sample_tick_q)
             begin
                 if (continuous_mode_q)
                 begin
                     if (!capture_paused_q && !page_wait_q)
                     begin
+                        current_stall_samples_q <= 32'd0;
                         continuous_sample_index_q <= continuous_sample_index_q + 32'd1;
                         capture_count_q <= capture_count_q + {{SAMPLE_DEPTH_W{1'b0}}, 1'b1};
                         if (write_page_q)
@@ -470,13 +450,20 @@ begin
                         else
                             page_write_offset_q <= page_write_offset_q + {{(PAGE_DEPTH_W-1){1'b0}}, 1'b1};
                     end
+                    else
+                    begin
+                        dropped_sample_count_q  <= dropped_sample_count_q + 32'd1;
+                        current_stall_samples_q <= current_stall_next_w;
+                        if (current_stall_next_w > max_stall_samples_q)
+                            max_stall_samples_q <= current_stall_next_w;
+                    end
                 end
-                else if (trigger_mode_q == TRIG_IMMEDIATE)
+                else
                 begin
                     write_ptr_q             <= write_ptr_q + {{(SAMPLE_DEPTH_W-1){1'b0}}, 1'b1};
                     capture_count_q         <= capture_count_q + {{SAMPLE_DEPTH_W{1'b0}}, 1'b1};
 
-                    if (capture_count_q + {{SAMPLE_DEPTH_W{1'b0}}, 1'b1} >= target_w[SAMPLE_DEPTH_W:0])
+                    if (capture_count_q + {{SAMPLE_DEPTH_W{1'b0}}, 1'b1} >= target_count_w)
                     begin
                         capture_active_q <= 1'b0;
                         capture_done_q   <= 1'b1;
@@ -485,54 +472,6 @@ begin
                         read_remaining_q <= capture_count_q + {{SAMPLE_DEPTH_W{1'b0}}, 1'b1};
                         memory_read_page_q   <= 1'b0;
                         memory_read_offset_q <= {PAGE_DEPTH_W{1'b0}};
-                    end
-                end
-                else
-                begin
-                    sample_prev_q       <= sample_i;
-                    sample_prev_valid_q <= 1'b1;
-                    write_ptr_q         <= write_ptr_q + {{(SAMPLE_DEPTH_W-1){1'b0}}, 1'b1};
-
-                    if (!trigger_seen_q)
-                    begin
-                        if (capture_count_q != SAMPLE_DEPTH[SAMPLE_DEPTH_W:0])
-                            capture_count_q <= capture_count_q + {{SAMPLE_DEPTH_W{1'b0}}, 1'b1};
-
-                        if (trigger_match_w)
-                        begin
-                            trigger_seen_q       <= 1'b1;
-                            trigger_read_start_q <= trigger_read_start_w;
-                            trigger_pre_count_q  <= trigger_pre_available_w;
-                            post_count_q         <= {(SAMPLE_DEPTH_W+1){1'b0}};
-                            capture_count_q      <= trigger_total_at_trigger_w;
-
-                            if (post_target_w == {(SAMPLE_DEPTH_W+1){1'b0}})
-                            begin
-                                capture_active_q <= 1'b0;
-                                capture_done_q   <= 1'b1;
-                                read_ptr_q       <= trigger_read_start_w;
-                                read_index_q     <= 32'd0;
-                                read_remaining_q <= trigger_total_at_trigger_w;
-                                memory_read_page_q   <= trigger_read_start_w[SAMPLE_DEPTH_W-1];
-                                memory_read_offset_q <= trigger_read_start_w[PAGE_DEPTH_W-1:0];
-                            end
-                        end
-                    end
-                    else
-                    begin
-                        post_count_q     <= post_count_next_w;
-                        capture_count_q  <= trigger_total_after_post_w;
-
-                        if (post_count_next_w >= post_target_w)
-                        begin
-                            capture_active_q <= 1'b0;
-                            capture_done_q   <= 1'b1;
-                            read_ptr_q       <= trigger_read_start_q;
-                            read_index_q     <= 32'd0;
-                            read_remaining_q <= trigger_total_after_post_w;
-                            memory_read_page_q   <= trigger_read_start_q[SAMPLE_DEPTH_W-1];
-                            memory_read_offset_q <= trigger_read_start_q[PAGE_DEPTH_W-1:0];
-                        end
                     end
                 end
             end
@@ -573,40 +512,25 @@ begin
 
                 CMD_SET_DIV:
                 begin
-                    sample_div_q <= value_w;
+                    sample_div_q         <= value_w;
+                    sample_every_clock_q <= (value_w == 32'd0);
                     queue_control_response({RESP_ACK, CMD_SET_DIV, value_w});
                 end
 
                 CMD_SET_COUNT:
                 begin
-                    requested_samples_q <= value_w;
+                    requested_target_q <= requested_value_target_w;
                     queue_control_response({RESP_ACK, CMD_SET_COUNT, value_w});
                 end
 
                 CMD_SET_TRIGGER:
-                begin
-                    if (arg_w[2:0] > TRIG_VALUE)
-                        queue_control_response({RESP_ERROR, CMD_SET_TRIGGER, 24'b0, ERR_BAD_CMD});
-                    else
-                    begin
-                        trigger_mode_q  <= arg_w[2:0];
-                        trigger_mask_q  <= value_w[15:8];
-                        trigger_value_q <= value_w[7:0];
-                        queue_control_response({RESP_ACK, CMD_SET_TRIGGER, value_w});
-                    end
-                end
+                    queue_control_response({RESP_ERROR, CMD_SET_TRIGGER, 24'b0, ERR_BAD_CMD});
 
                 CMD_SET_PRE:
-                begin
-                    pre_samples_q <= value_w;
-                    queue_control_response({RESP_ACK, CMD_SET_PRE, value_w});
-                end
+                    queue_control_response({RESP_ERROR, CMD_SET_PRE, 24'b0, ERR_BAD_CMD});
 
                 CMD_SET_POST:
-                begin
-                    post_samples_q <= value_w;
-                    queue_control_response({RESP_ACK, CMD_SET_POST, value_w});
-                end
+                    queue_control_response({RESP_ERROR, CMD_SET_POST, 24'b0, ERR_BAD_CMD});
 
                 CMD_ARM:
                 begin
@@ -616,7 +540,7 @@ begin
                     begin
                         reset_app_state();
                         capture_active_q <= 1'b1;
-                        queue_control_response({RESP_ACK, CMD_ARM, target_w});
+                        queue_control_response({RESP_ACK, CMD_ARM, target_32_w});
                     end
                 end
 
@@ -646,7 +570,6 @@ begin
                 begin
                     if (ctrl_valid_q && !ctrl_drain_w)
                         response_drop_count_q <= response_drop_count_q + 32'd1;
-                    reset_trigger_config();
                     reset_app_state();
                     queue_control_response({RESP_ACK, CMD_RESET, 32'd0});
                 end
@@ -725,7 +648,7 @@ begin
                         queue_control_response({RESP_ERROR, CMD_READ, 24'b0, ERR_NO_DATA});
                     else
                     begin
-                        queue_control_response({RESP_SAMPLE, read_index_q, memory_read_sample_q});
+                        queue_control_response({RESP_SAMPLE, read_index_q, memory_read_sample_w});
                         read_ptr_q       <= read_ptr_next_w;
                         read_index_q     <= read_index_q + 32'd1;
                         read_remaining_q <= read_remaining_q - {{SAMPLE_DEPTH_W{1'b0}}, 1'b1};
@@ -798,7 +721,7 @@ begin
             end
             else if (readout_sample_valid_q && stream_ready_w && !cmd_blocks_stream_w)
             begin
-                stream_frame_q       <= {RESP_SAMPLE, read_index_q, memory_read_sample_q};
+                stream_frame_q       <= {RESP_SAMPLE, read_index_q, memory_read_sample_w};
                 stream_valid_q       <= 1'b1;
                 read_ptr_q           <= read_ptr_next_w;
                 read_index_q         <= read_index_q + 32'd1;
@@ -846,10 +769,10 @@ begin
                 else if (packed_sample_valid_q)
                 begin
                     case (packed_fill_count_q)
-                    3'd0: packed_payload_q[31:24] <= memory_read_sample_q;
-                    3'd1: packed_payload_q[23:16] <= memory_read_sample_q;
-                    3'd2: packed_payload_q[15:8]  <= memory_read_sample_q;
-                    default: packed_payload_q[7:0] <= memory_read_sample_q;
+                    3'd0: packed_payload_q[31:24] <= memory_read_sample_w;
+                    3'd1: packed_payload_q[23:16] <= memory_read_sample_w;
+                    3'd2: packed_payload_q[15:8]  <= memory_read_sample_w;
+                    default: packed_payload_q[7:0] <= memory_read_sample_w;
                     endcase
                     packed_read_offset_q    <= packed_next_offset_w;
                     packed_remaining_q      <= packed_remaining_q - 32'd1;
