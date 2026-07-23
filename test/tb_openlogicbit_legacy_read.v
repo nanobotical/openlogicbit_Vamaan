@@ -21,6 +21,11 @@ wire send_data;
 
 integer sample_count = 0;
 integer cycle_count = 0;
+integer app_read_req_count = 0;
+integer ram_read_en_count = 0;
+reg [7:0] first_sample = 8'h00;
+reg [7:0] last_sample = 8'h00;
+reg have_first_sample = 1'b0;
 
 always #5 clk = ~clk;
 
@@ -59,6 +64,16 @@ begin
     cycle_count <= cycle_count + 1;
     sample_i <= sample_i + 8'd1;
 
+    if (dut.ram_read_req_q)
+        app_read_req_count <= app_read_req_count + 1;
+    if (dut.u_sample_ram.read_en_q)
+        ram_read_en_count <= ram_read_en_count + 1;
+    if (dut.read_remaining_q == 0 && dut.ram_read_req_q)
+    begin
+        $display("EXTRA_LEGACY_READ_REQ_AFTER_DONE");
+        $fatal;
+    end
+
     if (send_data && resp_frame[47:40] == RESP_SAMPLE)
     begin
         if (resp_frame[39:8] !== sample_count[31:0])
@@ -67,6 +82,18 @@ begin
                      sample_count, resp_frame[39:8], resp_frame);
             $fatal;
         end
+        if (!have_first_sample)
+        begin
+            first_sample <= resp_frame[7:0];
+            have_first_sample <= 1'b1;
+        end
+        else if (resp_frame[7:0] !== last_sample + 8'd1)
+        begin
+            $display("BAD_LEGACY_SAMPLE_SEQUENCE previous=%0d current=%0d index=%0d",
+                     last_sample, resp_frame[7:0], sample_count);
+            $fatal;
+        end
+        last_sample <= resp_frame[7:0];
         sample_count <= sample_count + 1;
     end
 
@@ -97,6 +124,23 @@ begin
     wait (send_data && resp_frame[47:40] == RESP_SAMPLE);
     send_cmd(8'h40, 32'd0);
     wait (sample_count == 2);
+    @(posedge clk);
+    if (app_read_req_count != 2 || ram_read_en_count != 2)
+    begin
+        $display("BAD_LEGACY_READ_REQ_COUNTS app=%0d ram=%0d",
+                 app_read_req_count, ram_read_en_count);
+        $fatal;
+    end
+    if (dut.read_remaining_q != 2)
+    begin
+        $display("BAD_LEGACY_REMAINING_AFTER_TWO_READS read=%0d", dut.read_remaining_q);
+        $fatal;
+    end
+    if (last_sample !== first_sample + 8'd1)
+    begin
+        $display("BAD_LEGACY_LAST_SAMPLE first=%0d last=%0d", first_sample, last_sample);
+        $fatal;
+    end
 
     $display("PASS legacy_samples=%0d", sample_count);
     $finish;

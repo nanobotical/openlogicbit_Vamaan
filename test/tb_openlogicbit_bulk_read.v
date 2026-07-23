@@ -22,6 +22,11 @@ wire send_data;
 integer sent_count = 0;
 integer sample_count = 0;
 integer cycle_count = 0;
+integer app_read_req_count = 0;
+integer ram_read_en_count = 0;
+reg [7:0] first_sample = 8'h00;
+reg [7:0] last_sample = 8'h00;
+reg have_first_sample = 1'b0;
 
 always #5 clk = ~clk;
 
@@ -60,11 +65,41 @@ begin
     cycle_count <= cycle_count + 1;
     sample_i <= sample_i + 8'd1;
 
+    if (dut.ram_read_req_q)
+        app_read_req_count <= app_read_req_count + 1;
+    if (dut.u_sample_ram.read_en_q)
+        ram_read_en_count <= ram_read_en_count + 1;
+    if (!dut.readout_active_q && dut.readout_remaining_q == 0 && dut.ram_read_req_q)
+    begin
+        $display("EXTRA_READ_REQ_AFTER_DONE");
+        $fatal;
+    end
+
     if (send_data)
     begin
         sent_count <= sent_count + 1;
         if (resp_frame[47:40] == RESP_SAMPLE)
+        begin
+            if (resp_frame[39:8] !== sample_count[31:0])
+            begin
+                $display("BAD_INDEX expected=%0d got=%0d frame=%h",
+                         sample_count, resp_frame[39:8], resp_frame);
+                $fatal;
+            end
+            if (!have_first_sample)
+            begin
+                first_sample <= resp_frame[7:0];
+                have_first_sample <= 1'b1;
+            end
+            else if (resp_frame[7:0] !== last_sample + 8'd1)
+            begin
+                $display("BAD_SAMPLE_SEQUENCE previous=%0d current=%0d index=%0d",
+                         last_sample, resp_frame[7:0], sample_count);
+                $fatal;
+            end
+            last_sample <= resp_frame[7:0];
             sample_count <= sample_count + 1;
+        end
     end
 
     if (cycle_count > 5000)
@@ -94,6 +129,23 @@ begin
     wait (send_data && resp_frame[47:40] == RESP_ACK);
 
     wait (sample_count == 16);
+    @(posedge clk);
+    if (app_read_req_count != 16 || ram_read_en_count != 16)
+    begin
+        $display("BAD_READ_REQ_COUNTS app=%0d ram=%0d", app_read_req_count, ram_read_en_count);
+        $fatal;
+    end
+    if (dut.read_remaining_q != 0 || dut.readout_remaining_q != 0)
+    begin
+        $display("BAD_REMAINING read=%0d readout=%0d",
+                 dut.read_remaining_q, dut.readout_remaining_q);
+        $fatal;
+    end
+    if (last_sample !== first_sample + 8'd15)
+    begin
+        $display("BAD_LAST_SAMPLE first=%0d last=%0d", first_sample, last_sample);
+        $fatal;
+    end
     $display("PASS sent=%0d samples=%0d", sent_count, sample_count);
     $finish;
 end

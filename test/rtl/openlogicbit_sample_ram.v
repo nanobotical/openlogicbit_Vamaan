@@ -35,6 +35,9 @@ reg                         write_en_q;
 reg                         write_page_q;
 reg [PAGE_DEPTH_W-1:0]      write_offset_q;
 reg [NUM_CHANNELS-1:0]      write_sample_q;
+reg                         read_en_q;
+reg                         read_page_q;
+reg [PAGE_DEPTH_W-1:0]      read_offset_q;
 
 always @(posedge clk)
 begin
@@ -45,6 +48,9 @@ begin
         write_page_q   <= 1'b0;
         write_offset_q <= {PAGE_DEPTH_W{1'b0}};
         write_sample_q <= {NUM_CHANNELS{1'b0}};
+        read_en_q      <= 1'b0;
+        read_page_q    <= 1'b0;
+        read_offset_q  <= {PAGE_DEPTH_W{1'b0}};
     end
     else
     begin
@@ -61,12 +67,16 @@ begin
         write_offset_q <= write_offset_i;
         write_sample_q <= write_sample_i;
 
-        if (read_req_i)
+        read_en_q     <= read_req_i;
+        read_page_q   <= read_page_i;
+        read_offset_q <= read_offset_i;
+
+        if (read_en_q)
         begin
-            if (read_page_i)
-                read_sample_o <= sample_mem1[read_offset_i];
+            if (read_page_q)
+                read_sample_o <= sample_mem1[read_offset_q];
             else
-                read_sample_o <= sample_mem0[read_offset_i];
+                read_sample_o <= sample_mem0[read_offset_q];
         end
     end
 end

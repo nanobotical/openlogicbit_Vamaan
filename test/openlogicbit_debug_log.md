@@ -1465,6 +1465,106 @@ Required Efinity validation:
 - Check specifically whether paths from `capture_count_q[*]` still end at `u_sample_ram/sample_mem*.RE`.
 - If the bottleneck moves, inspect the new startpoint/endpoint before changing unrelated logic.
 
+## 2026-07-23 - Added RAM-Local Read Enable Register For Remaining-Count STA Path
+
+New STA symptom:
+
+- Efinity final STA confirmed the previous `capture_count_q[*] -> sample_mem*.RE` path was gone.
+- The new worst path still ended at Sample RAM RE.
+- New failing startpoints included:
+  - `readout_remaining_q[2]`
+  - `readout_remaining_q[4]`
+  - `read_remaining_q[2]`
+  - `packed_remaining_q[4]`
+  - `packed_remaining_q[8]`
+  - `packed_remaining_q[16]`
+  - `packed_remaining_q[28]`
+  - `cmd_q[42]`
+- Reported timing improved from -4.104 ns / 70.902 MHz to about -3.062 ns / 76.558 MHz, but Sample RAM RE was still the endpoint.
+
+RTL trace:
+
+- `ram_read_req_q` is still generated in the main app always block.
+- The request-generation branches are:
+  - legacy `CMD_READ`: checks `capture_done_q` and `read_remaining_q`, then asserts `ram_read_req_q`;
+  - streaming readout prefetch: checks `readout_remaining_q != 0` plus prefetch/sample-valid state, then asserts `ram_read_req_q`;
+  - packed readout prefetch: checks `packed_can_fetch_w`, which includes `packed_remaining_q != 0`, then asserts `ram_read_req_q`;
+  - packed completion restore path: checks `packed_remaining_q == 0` after a send.
+- `cmd_q[42]` reaches the request path through `cmd_w = cmd_q[47:40]`, command decode, and `cmd_blocks_stream_w`.
+- Therefore multiple independent app conditions were still multiplexed into the single `ram_read_req_q` pulse.
+- Even though `ram_read_req_q` is registered, flattening and RAM enable inference still left the app-side request-generation cone as the critical path to the RAM RE endpoint.
+
+Fix:
+
+- Added a RAM-local read command stage inside `openlogicbit_sample_ram`:
+
+```verilog
+reg                         read_en_q;
+reg                         read_page_q;
+reg [PAGE_DEPTH_W-1:0]      read_offset_q;
+```
+
+- The RAM wrapper now captures `read_req_i`, `read_page_i`, and `read_offset_i` first.
+- The actual memory read is driven one cycle later by the local `read_en_q/read_page_q/read_offset_q` registers.
+- Added one extra data-valid stage in the app readout pipelines:
+  - `readout_ram_valid_q`
+  - `packed_ram_valid_q`
+  - `CMD_READ_WAIT2` for legacy single-sample reads
+- This prevents stale RAM output from being consumed after inserting the RAM-local request stage.
+- Packed prefetch now waits for `!packed_ram_valid_q` as well as the existing prefetch/sample-valid guards.
+
+Expected timing impact:
+
+- `readout_remaining_q`, `read_remaining_q`, `packed_remaining_q`, and `cmd_q` now feed only the app-side `ram_read_req_q` register.
+- The Sample RAM RE should be driven by the local RAM wrapper register `read_en_q`.
+- If Sample RAM RE remains a top endpoint, the expected startpoint should be `u_sample_ram/read_en_q`, not app counters or command registers.
+
+Functional impact:
+
+- Adds one internal read-latency cycle to:
+  - legacy `CMD_READ`;
+  - streaming bulk sample readout;
+  - packed page readout.
+- No packet format changes.
+- No capture timing changes.
+- Bulk readout is slower by one internal cycle per fetch in simulation, but still dominated by RAH transport on hardware.
+- Reset/abort clear the new valid stages.
+
+Verification:
+
+- Assertion-enhanced app-only bulk read test:
+
+```text
+PASS sent=20 samples=16
+```
+
+- Assertion-enhanced legacy per-sample read test:
+
+```text
+PASS legacy_samples=2
+```
+
+- Top-level response bridge test:
+
+```text
+PASS rx_sent=20 rx_samples=16
+```
+
+- The enhanced app tests check:
+  - one app read request per requested sample;
+  - one RAM-local read enable per requested sample;
+  - no read request after readout is done;
+  - sample packet indices;
+  - first/last sample sequence;
+  - readout remaining counters after completion.
+
+Required Efinity validation:
+
+- Rebuild and rerun final STA.
+- Check whether any top path still ends at `u_openlogicbit/u_sample_ram/sample_mem*.RE`.
+- If it does, verify the startpoint is the RAM-local `read_en_q` path rather than `readout_remaining_q`, `read_remaining_q`, `packed_remaining_q`, or `cmd_q`.
+- Record new WNS, new maximum analyzed `system_clk` frequency, and the new critical startpoint/endpoint.
+
 ## Open Issues
 
 - Full 100 MHz timing closure should be rerun after the immediate-only modularization and top-level clock move.
