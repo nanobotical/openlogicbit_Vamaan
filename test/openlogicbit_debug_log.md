@@ -1565,6 +1565,96 @@ Required Efinity validation:
 - If it does, verify the startpoint is the RAM-local `read_en_q` path rather than `readout_remaining_q`, `read_remaining_q`, `packed_remaining_q`, or `cmd_q`.
 - Record new WNS, new maximum analyzed `system_clk` frequency, and the new critical startpoint/endpoint.
 
+## Issue: Status Response and RAM Read Data Paths Still Limit 100 MHz
+
+Observed:
+
+- After registering Sample RAM read enable locally, Efinity STA improved to:
+  - maximum analyzed `system_clk` frequency: 86.237 MHz
+  - worst setup slack: -1.596 ns
+  - worst hold slack: +0.217 ns
+- The previous app-counter/command-register paths into `sample_mem*.RE` were no longer reported.
+- New group 1 critical path:
+  - start: `u_openlogicbit/cmd_q[37]~FF`
+  - end: `u_openlogicbit/ctrl_frame_q[10]~FF`
+  - slack: -1.596 ns
+  - logic levels: 8
+- Related starts included `cmd_q[36]`, `cmd_q[38]`, and `cmd_q[39]`.
+- New group 2 critical paths started at Sample RAM output pins and ended at `memory_read_sample_w[*]`.
+- The STA reported a 6.487 ns RAM output delay plus three or four LUT/routing stages.
+
+RTL source:
+
+- `cmd_q[39:32]` is decoded as `arg_w`.
+- `cmd_q[39:36]` affects `ctrl_frame_q[10]` through the `CMD_STATUS` branch:
+
+```verilog
+CMD_STATUS:
+    queue_control_response({RESP_STATUS, status_flags_w, status_value(arg_w)});
+```
+
+- `status_value(arg_w)` is a wide selector over several 32-bit status counters and feeds the low 32 bits of the response frame.
+- `ctrl_frame_q[10]` is therefore driven by a command-argument-selected status-value mux in the same cycle as command execution.
+- `memory_read_sample_w` is a wire driven by `u_sample_ram.read_sample_o`.
+- The RAM wrapper selected between `sample_mem0` and `sample_mem1` output data in the same always block that registered `read_sample_o`.
+
+Fix:
+
+- Added a prepared status response stage:
+  - `status_flags_q`
+  - `status_value_q`
+  - `CMD_STATUS_SEND`
+- `CMD_STATUS` now registers the status flags/value first, then queues the response from those registered values on the following internal command FSM cycle.
+- Added a RAM-local post-read output stage:
+  - `read_result_valid_q`
+  - `read_result_page_q`
+  - `read_sample0_q`
+  - `read_sample1_q`
+- The RAM wrapper now reads both banks into local bank-output registers, then selects the already-registered bank data one cycle later.
+- Added one more app-side read-valid stage:
+  - `readout_data_valid_q`
+  - `packed_data_valid_q`
+  - `CMD_READ_WAIT3` for legacy single-sample reads
+- This preserves data/valid alignment after the extra RAM-local output stage.
+
+Functional impact:
+
+- `CMD_STATUS` gains one internal command-processing cycle.
+- Legacy `CMD_READ` gains one internal wait state.
+- Streaming and packed readout gain one internal data-valid stage.
+- Packet formats and command opcodes are unchanged.
+- Capture write timing is unchanged.
+
+Verification:
+
+- The first simulation after adding the RAM output stage caught stale sample alignment:
+  - first sample was stale zero;
+  - second sample jumped to the live RAM value.
+- Adding the extra app-side valid stage fixed the alignment.
+- Passing tests:
+
+```text
+PASS sent=20 samples=16
+PASS legacy_samples=2
+PASS status_response
+PASS rx_sent=20 rx_samples=16
+```
+
+- App tests now also count the RAM-local `read_result_valid_q` stage.
+- Active Efinity RTL syntax/elaboration passes locally with the existing generated FIFO warnings.
+
+Required Efinity validation:
+
+- Rebuild and rerun final STA.
+- Check whether `cmd_q[*] -> ctrl_frame_q[*]` remains a top path.
+- Check whether Sample RAM RDATA -> `memory_read_sample_w[*]` remains a top path.
+- Record new WNS, new maximum analyzed `system_clk` frequency, and any moved critical path.
+
+Efinity validation result:
+
+- User rebuilt in Efinity after this fix and reported worst setup slack improved to -0.329 ns.
+- Timing is not fully closed yet, but this confirms the status-response staging and RAM output-register staging improved the current bottleneck.
+
 ## Open Issues
 
 - Full 100 MHz timing closure should be rerun after the immediate-only modularization and top-level clock move.

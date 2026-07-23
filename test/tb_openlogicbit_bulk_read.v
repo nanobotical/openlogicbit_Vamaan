@@ -24,6 +24,7 @@ integer sample_count = 0;
 integer cycle_count = 0;
 integer app_read_req_count = 0;
 integer ram_read_en_count = 0;
+integer ram_result_valid_count = 0;
 reg [7:0] first_sample = 8'h00;
 reg [7:0] last_sample = 8'h00;
 reg have_first_sample = 1'b0;
@@ -69,6 +70,8 @@ begin
         app_read_req_count <= app_read_req_count + 1;
     if (dut.u_sample_ram.read_en_q)
         ram_read_en_count <= ram_read_en_count + 1;
+    if (dut.u_sample_ram.read_result_valid_q)
+        ram_result_valid_count <= ram_result_valid_count + 1;
     if (!dut.readout_active_q && dut.readout_remaining_q == 0 && dut.ram_read_req_q)
     begin
         $display("EXTRA_READ_REQ_AFTER_DONE");
@@ -130,9 +133,10 @@ begin
 
     wait (sample_count == 16);
     @(posedge clk);
-    if (app_read_req_count != 16 || ram_read_en_count != 16)
+    if (app_read_req_count != 16 || ram_read_en_count != 16 || ram_result_valid_count != 16)
     begin
-        $display("BAD_READ_REQ_COUNTS app=%0d ram=%0d", app_read_req_count, ram_read_en_count);
+        $display("BAD_READ_REQ_COUNTS app=%0d ram=%0d result=%0d",
+                 app_read_req_count, ram_read_en_count, ram_result_valid_count);
         $fatal;
     end
     if (dut.read_remaining_q != 0 || dut.readout_remaining_q != 0)

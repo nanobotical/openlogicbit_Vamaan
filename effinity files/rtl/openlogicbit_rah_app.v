@@ -71,16 +71,18 @@ localparam ERR_NO_DATA    = 8'h03;
 localparam PAGE_DEPTH     = SAMPLE_DEPTH / 2;
 localparam PAGE_DEPTH_W   = SAMPLE_DEPTH_W - 1;
 
-localparam CMD_IDLE       = 3'd0;
-localparam CMD_WAIT0      = 3'd1;
-localparam CMD_WAIT1      = 3'd2;
-localparam CMD_POP        = 3'd3;
-localparam CMD_EXEC       = 3'd4;
-localparam CMD_READ_WAIT0 = 3'd5;
-localparam CMD_READ_WAIT1 = 3'd6;
-localparam CMD_READ_WAIT2 = 3'd7;
+localparam CMD_IDLE        = 4'd0;
+localparam CMD_WAIT0       = 4'd1;
+localparam CMD_WAIT1       = 4'd2;
+localparam CMD_POP         = 4'd3;
+localparam CMD_EXEC        = 4'd4;
+localparam CMD_READ_WAIT0  = 4'd5;
+localparam CMD_READ_WAIT1  = 4'd6;
+localparam CMD_READ_WAIT2  = 4'd7;
+localparam CMD_READ_WAIT3  = 4'd8;
+localparam CMD_STATUS_SEND = 4'd9;
 
-reg [2:0] cmd_state_q;
+reg [3:0] cmd_state_q;
 reg [RAH_PACKET_WIDTH-1:0] cmd_q;
 
 reg [31:0] sample_div_q;
@@ -101,12 +103,15 @@ reg overflow_q;
 reg readout_active_q;
 reg readout_prefetch_valid_q;
 reg readout_ram_valid_q;
+reg readout_data_valid_q;
 reg readout_sample_valid_q;
 
 reg [RAH_PACKET_WIDTH-1:0] ctrl_frame_q;
 reg ctrl_valid_q;
 reg [RAH_PACKET_WIDTH-1:0] stream_frame_q;
 reg stream_valid_q;
+reg [7:0] status_flags_q;
+reg [31:0] status_value_q;
 
 reg [31:0] command_count_q;
 reg [31:0] ctrl_sent_count_q;
@@ -136,6 +141,7 @@ reg packed_readout_active_q;
 reg packed_send_pending_q;
 reg packed_prefetch_valid_q;
 reg packed_ram_valid_q;
+reg packed_data_valid_q;
 reg packed_sample_valid_q;
 reg packed_page_q;
 reg [PAGE_DEPTH_W-1:0] packed_read_offset_q;
@@ -243,6 +249,7 @@ begin
     readout_active_q    <= 1'b0;
     readout_prefetch_valid_q <= 1'b0;
     readout_ram_valid_q      <= 1'b0;
+    readout_data_valid_q     <= 1'b0;
     readout_sample_valid_q   <= 1'b0;
     div_count_q         <= 32'd0;
     sample_tick_q       <= 1'b0;
@@ -275,6 +282,7 @@ begin
     packed_send_pending_q   <= 1'b0;
     packed_prefetch_valid_q <= 1'b0;
     packed_ram_valid_q      <= 1'b0;
+    packed_data_valid_q     <= 1'b0;
     packed_sample_valid_q   <= 1'b0;
     packed_page_q           <= 1'b0;
     packed_read_offset_q    <= {PAGE_DEPTH_W{1'b0}};
@@ -320,6 +328,8 @@ begin
         resp_frame          <= {RAH_PACKET_WIDTH{1'b0}};
         ctrl_frame_q        <= {RAH_PACKET_WIDTH{1'b0}};
         ctrl_valid_q        <= 1'b0;
+        status_flags_q      <= 8'd0;
+        status_value_q      <= 32'd0;
         request_data        <= 1'b0;
         cmd_state_q         <= CMD_IDLE;
         cmd_q               <= {RAH_PACKET_WIDTH{1'b0}};
@@ -354,6 +364,12 @@ begin
         if (readout_ram_valid_q)
         begin
             readout_ram_valid_q      <= 1'b0;
+            readout_data_valid_q     <= 1'b1;
+        end
+
+        if (readout_data_valid_q)
+        begin
+            readout_data_valid_q     <= 1'b0;
             readout_sample_valid_q   <= 1'b1;
         end
 
@@ -366,6 +382,12 @@ begin
         if (packed_ram_valid_q)
         begin
             packed_ram_valid_q      <= 1'b0;
+            packed_data_valid_q     <= 1'b1;
+        end
+
+        if (packed_data_valid_q)
+        begin
+            packed_data_valid_q     <= 1'b0;
             packed_sample_valid_q   <= 1'b1;
         end
 
@@ -528,6 +550,9 @@ begin
             cmd_state_q <= CMD_READ_WAIT2;
 
         CMD_READ_WAIT2:
+            cmd_state_q <= CMD_READ_WAIT3;
+
+        CMD_READ_WAIT3:
         begin
             if (ctrl_ready_w)
             begin
@@ -536,6 +561,15 @@ begin
                 read_index_q     <= read_index_q + 32'd1;
                 read_remaining_q <= read_remaining_q - {{SAMPLE_DEPTH_W{1'b0}}, 1'b1};
                 cmd_state_q      <= CMD_IDLE;
+            end
+        end
+
+        CMD_STATUS_SEND:
+        begin
+            if (ctrl_ready_w)
+            begin
+                queue_control_response({RESP_STATUS, status_flags_q, status_value_q});
+                cmd_state_q <= CMD_IDLE;
             end
         end
 
@@ -595,12 +629,14 @@ begin
                     readout_active_q    <= 1'b0;
                     readout_prefetch_valid_q <= 1'b0;
                     readout_ram_valid_q      <= 1'b0;
+                    readout_data_valid_q     <= 1'b0;
                     readout_sample_valid_q   <= 1'b0;
                     readout_remaining_q <= {(SAMPLE_DEPTH_W+1){1'b0}};
                     packed_readout_active_q <= 1'b0;
                     packed_send_pending_q   <= 1'b0;
                     packed_prefetch_valid_q <= 1'b0;
                     packed_ram_valid_q      <= 1'b0;
+                    packed_data_valid_q     <= 1'b0;
                     packed_sample_valid_q   <= 1'b0;
                     stream_frame_q      <= {RAH_PACKET_WIDTH{1'b0}};
                     stream_valid_q      <= 1'b0;
@@ -681,7 +717,11 @@ begin
                 end
 
                 CMD_STATUS:
-                    queue_control_response({RESP_STATUS, status_flags_w, status_value(arg_w)});
+                begin
+                    status_flags_q <= status_flags_w;
+                    status_value_q <= status_value(arg_w);
+                    cmd_state_q    <= CMD_STATUS_SEND;
+                end
 
                 CMD_READ:
                 begin
@@ -705,6 +745,7 @@ begin
                         readout_active_q    <= 1'b1;
                         readout_prefetch_valid_q <= 1'b0;
                         readout_ram_valid_q      <= 1'b0;
+                        readout_data_valid_q     <= 1'b0;
                         readout_sample_valid_q   <= 1'b0;
                         readout_remaining_q <= readout_target_w;
                         queue_control_response({RESP_ACK, CMD_READ_START, readout_target_32_w});
@@ -723,6 +764,7 @@ begin
                         packed_send_pending_q   <= 1'b0;
                         packed_prefetch_valid_q <= 1'b0;
                         packed_ram_valid_q      <= 1'b0;
+                        packed_data_valid_q     <= 1'b0;
                         packed_sample_valid_q   <= 1'b0;
                         packed_page_q           <= read_page_select_w;
                         packed_read_offset_q    <= {PAGE_DEPTH_W{1'b0}};
@@ -741,7 +783,7 @@ begin
                     queue_control_response({RESP_ERROR, cmd_w, 24'b0, ERR_BAD_CMD});
                 endcase
 
-                if (cmd_w != CMD_READ)
+                if (cmd_w != CMD_READ && cmd_w != CMD_STATUS)
                     cmd_state_q <= CMD_IDLE;
             end
         end
@@ -755,7 +797,7 @@ begin
         if (readout_active_q)
         begin
             if (!readout_prefetch_valid_q && !readout_sample_valid_q &&
-                !readout_ram_valid_q &&
+                !readout_ram_valid_q && !readout_data_valid_q &&
                 readout_remaining_q != {(SAMPLE_DEPTH_W+1){1'b0}})
             begin
                 memory_read_page_q      <= read_ptr_q[SAMPLE_DEPTH_W-1];
@@ -793,6 +835,7 @@ begin
                     packed_payload_q      <= 32'd0;
                     packed_prefetch_valid_q <= 1'b0;
                     packed_ram_valid_q      <= 1'b0;
+                    packed_data_valid_q     <= 1'b0;
                     packed_sample_valid_q   <= 1'b0;
                     if (packed_remaining_q == 32'd0)
                     begin
@@ -806,7 +849,8 @@ begin
             end
             else if (packed_can_fetch_w)
             begin
-                if (!packed_prefetch_valid_q && !packed_ram_valid_q && !packed_sample_valid_q)
+                if (!packed_prefetch_valid_q && !packed_ram_valid_q &&
+                    !packed_data_valid_q && !packed_sample_valid_q)
                 begin
                     memory_read_page_q      <= packed_page_q;
                     memory_read_offset_q    <= packed_read_offset_q;
