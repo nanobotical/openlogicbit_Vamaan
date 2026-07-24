@@ -81,6 +81,8 @@ localparam CMD_READ_WAIT1  = 4'd6;
 localparam CMD_READ_WAIT2  = 4'd7;
 localparam CMD_READ_WAIT3  = 4'd8;
 localparam CMD_STATUS_SEND = 4'd9;
+localparam CMD_ARM_START   = 4'd10;
+localparam CMD_CONT_RUN    = 4'd11;
 
 reg [3:0] cmd_state_q;
 reg [RAH_PACKET_WIDTH-1:0] cmd_q;
@@ -184,7 +186,7 @@ wire [SAMPLE_DEPTH_W-1:0] read_ptr_next_w =
 wire ctrl_drain_w = ctrl_valid_q && !wr_fifo_full;
 wire ctrl_ready_w = !ctrl_valid_q || ctrl_drain_w;
 wire stream_drain_w = !ctrl_valid_q && stream_valid_q && !wr_fifo_full;
-wire stream_ready_w = !stream_valid_q || stream_drain_w;
+wire stream_ready_w = !stream_valid_q;
 wire cmd_reset_abort_w = (cmd_w == CMD_RESET) || (cmd_w == CMD_ABORT);
 wire cmd_exec_ready_w = cmd_reset_abort_w || ctrl_ready_w;
 wire cmd_blocks_stream_w = (cmd_state_q == CMD_EXEC) && cmd_exec_ready_w &&
@@ -582,6 +584,35 @@ begin
             end
         end
 
+        CMD_ARM_START:
+        begin
+            if (ctrl_ready_w)
+            begin
+                reset_app_state();
+                capture_active_q <= 1'b1;
+                queue_control_response({RESP_ACK, CMD_ARM, target_32_w});
+                cmd_state_q <= CMD_IDLE;
+            end
+        end
+
+        CMD_CONT_RUN:
+        begin
+            if (ctrl_ready_w)
+            begin
+                reset_app_state();
+                continuous_mode_q      <= 1'b1;
+                capture_active_q       <= 1'b1;
+                capture_paused_q       <= 1'b0;
+                page_wait_q            <= 1'b0;
+                write_page_q           <= 1'b0;
+                page_write_offset_q    <= {PAGE_DEPTH_W{1'b0}};
+                page0_start_index_q    <= 32'd0;
+                page0_sample_count_q   <= 32'd0;
+                queue_control_response({RESP_ACK, CMD_CONT_START, page_depth_w});
+                cmd_state_q <= CMD_IDLE;
+            end
+        end
+
         CMD_EXEC:
         begin
             if (cmd_exec_ready_w)
@@ -620,11 +651,7 @@ begin
                     if (capture_active_q)
                         queue_control_response({RESP_ERROR, CMD_ARM, 24'b0, ERR_BUSY});
                     else
-                    begin
-                        reset_app_state();
-                        capture_active_q <= 1'b1;
-                        queue_control_response({RESP_ACK, CMD_ARM, target_32_w});
-                    end
+                        cmd_state_q <= CMD_ARM_START;
                 end
 
                 CMD_ABORT:
@@ -666,18 +693,7 @@ begin
                     if (capture_active_q || readout_active_q || packed_readout_active_q)
                         queue_control_response({RESP_ERROR, CMD_CONT_START, 24'b0, ERR_BUSY});
                     else
-                    begin
-                        reset_app_state();
-                        continuous_mode_q      <= 1'b1;
-                        capture_active_q       <= 1'b1;
-                        capture_paused_q       <= 1'b0;
-                        page_wait_q            <= 1'b0;
-                        write_page_q           <= 1'b0;
-                        page_write_offset_q    <= {PAGE_DEPTH_W{1'b0}};
-                        page0_start_index_q    <= 32'd0;
-                        page0_sample_count_q   <= 32'd0;
-                        queue_control_response({RESP_ACK, CMD_CONT_START, page_depth_w});
-                    end
+                        cmd_state_q <= CMD_CONT_RUN;
                 end
 
                 CMD_STOP:
@@ -793,7 +809,8 @@ begin
                     queue_control_response({RESP_ERROR, cmd_w, 24'b0, ERR_BAD_CMD});
                 endcase
 
-                if (cmd_w != CMD_READ && cmd_w != CMD_STATUS)
+                if (cmd_w != CMD_READ && cmd_w != CMD_STATUS &&
+                    cmd_w != CMD_ARM && cmd_w != CMD_CONT_START)
                     cmd_state_q <= CMD_IDLE;
             end
         end
@@ -809,7 +826,7 @@ begin
             if (!readout_prefetch_valid_q && !readout_sample_valid_q &&
                 !readout_ram_valid_q && !readout_data_valid_q &&
                 readout_remaining_q != {(SAMPLE_DEPTH_W+1){1'b0}})
-                
+
             begin
                 memory_read_page_q      <= read_ptr_q[SAMPLE_DEPTH_W-1];
                 memory_read_offset_q    <= read_ptr_q[PAGE_DEPTH_W-1:0];

@@ -38,6 +38,13 @@ wire app_backpressure = resp_pending_sys | send_data;
 integer rx_sent = 0;
 integer rx_samples = 0;
 integer cycle_count = 0;
+integer expected_sample_index = 0;
+reg [RAH_PACKET_WIDTH-1:0] prev_stream_frame = {RAH_PACKET_WIDTH{1'b0}};
+reg prev_stream_valid = 1'b0;
+reg prev_app_backpressure = 1'b0;
+reg [RAH_PACKET_WIDTH-1:0] first_sample_frame = {RAH_PACKET_WIDTH{1'b0}};
+reg [RAH_PACKET_WIDTH-1:0] last_sample_frame = {RAH_PACKET_WIDTH{1'b0}};
+reg have_first_sample = 1'b0;
 
 always #5 system_clk = ~system_clk;
 always #20 rx_pixel_clk = ~rx_pixel_clk;
@@ -78,11 +85,22 @@ begin
     sample_i <= sample_i + 8'd1;
     resp_ack_sys_sync <= {resp_ack_sys_sync[1:0], resp_ack_rx};
 
+    if (prev_app_backpressure && prev_stream_valid &&
+        dut.stream_frame_q !== prev_stream_frame)
+    begin
+        $display("STREAM_FRAME_CHANGED_DURING_BACKPRESSURE previous=%h current=%h",
+                 prev_stream_frame, dut.stream_frame_q);
+        $fatal;
+    end
+
     if (sys_reset)
     begin
         resp_ack_sys_sync <= 3'b000;
         resp_sys_payload <= {RAH_PACKET_WIDTH{1'b0}};
         resp_req_sys <= 1'b0;
+        prev_stream_frame <= {RAH_PACKET_WIDTH{1'b0}};
+        prev_stream_valid <= 1'b0;
+        prev_app_backpressure <= 1'b0;
     end
     else if (send_data && !resp_pending_sys)
     begin
@@ -99,6 +117,13 @@ begin
                  dut.readout_sample_valid_q, dut.ctrl_valid_q,
                  app_backpressure);
         $fatal;
+    end
+
+    if (!sys_reset)
+    begin
+        prev_stream_frame <= dut.stream_frame_q;
+        prev_stream_valid <= dut.stream_valid_q;
+        prev_app_backpressure <= app_backpressure;
     end
 end
 
@@ -140,7 +165,22 @@ begin
     begin
         rx_sent <= rx_sent + 1;
         if (resp_to_rah[47:40] == RESP_SAMPLE)
+        begin
+            if (resp_to_rah[39:8] !== expected_sample_index[31:0])
+            begin
+                $display("BAD_RX_SAMPLE_INDEX expected=%0d got=%0d frame=%h",
+                         expected_sample_index, resp_to_rah[39:8], resp_to_rah);
+                $fatal;
+            end
+            if (!have_first_sample)
+            begin
+                first_sample_frame <= resp_to_rah;
+                have_first_sample <= 1'b1;
+            end
+            last_sample_frame <= resp_to_rah;
+            expected_sample_index <= expected_sample_index + 1;
             rx_samples <= rx_samples + 1;
+        end
     end
 end
 
@@ -163,6 +203,12 @@ begin
 
     send_cmd(8'h41, 32'd16);
     wait (rx_samples == 16);
+
+    if (first_sample_frame[39:8] !== 32'd0 || last_sample_frame[39:8] !== 32'd15)
+    begin
+        $display("BAD_FIRST_LAST first=%h last=%h", first_sample_frame, last_sample_frame);
+        $fatal;
+    end
 
     $display("PASS rx_sent=%0d rx_samples=%0d", rx_sent, rx_samples);
     $finish;

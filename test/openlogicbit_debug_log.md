@@ -1882,9 +1882,231 @@ Efinity validation result:
   - worst hold slack: +0.214 ns
 - Timing is still not formally closed, but the design is within 15 ps of the 100 MHz target.
 
+## Issue: Response Backpressure Feeds Stream Frame Clock Enable
+
+Observed:
+
+- Efinity STA reported the new worst path:
+  - start: `openlogicbit_resp_req_sys~FF`
+  - end: `u_openlogicbit/stream_frame_q[15]~FF|CE`
+  - worst setup slack: -0.015 ns
+  - logic levels: 6
+- Related endpoints were other `stream_frame_q[*].CE` pins.
+- The report showed high fanout around the shared CE path:
+  - `n6208`: 42 pins
+  - `ceg_net616`: 43 pins
+- The endpoint was the clock-enable pin, not the data input.
+
+RTL source:
+
+- In `top.v`, `openlogicbit_resp_req_sys` contributes to app backpressure through:
+
+```verilog
+wire openlogicbit_resp_pending_sys =
+    openlogicbit_resp_req_sys ^ openlogicbit_resp_ack_sys_sync[2];
+
+assign openlogicbit_resp_fifo_backpressure =
+    openlogicbit_resp_pending_sys | openlogicbit_send_data;
+```
+
+- That signal is connected to the app as `wr_fifo_full`.
+- In `openlogicbit_rah_app.v`, the stream-frame producer used:
+
+```verilog
+wire stream_drain_w = !ctrl_valid_q && stream_valid_q && !wr_fifo_full;
+wire stream_ready_w = !stream_valid_q || stream_drain_w;
+```
+
+- `stream_ready_w` controlled both streaming and packed updates to `stream_frame_q`.
+- Because `stream_drain_w` included `wr_fifo_full`, and `wr_fifo_full` came from the top-level response handshake, synthesis inferred a shared CE for all `stream_frame_q` bits that included the long backpressure path.
+
+Fix:
+
+- Removed same-cycle drain/refill from the stream-frame producer:
+
+```verilog
+wire stream_ready_w = !stream_valid_q;
+```
+
+- `stream_frame_q` now loads only when the local stream buffer is empty.
+- The existing send path still drains `stream_valid_q` when output backpressure is clear.
+
+Expected timing impact:
+
+- Removes `openlogicbit_resp_req_sys/openlogicbit_resp_fifo_backpressure` from the `stream_frame_q` load-enable path.
+- Reduces the high-fanout CE cone for `stream_frame_q`.
+
+Functional impact:
+
+- Adds one internal bubble between streamed/packed response frames when the stream buffer drains.
+- No packet format changes.
+- No response-frame ordering changes.
+- No dropped-frame behavior changes.
+- Bulk readout and packed readout may be slightly slower internally, but transport remains the dominant bottleneck.
+
+Verification:
+
+- Preserved passing tests:
+
+```text
+PASS sent=20 samples=16
+PASS legacy_samples=2
+PASS status_response
+PASS rx_sent=20 rx_samples=16
+PASS capture_boundaries
+PASS stall_counters
+```
+
+- Strengthened `tb_openlogicbit_response_bridge` to check:
+  - `stream_frame_q` remains stable during response backpressure;
+  - sample response frames are not duplicated or skipped;
+  - first sample response index is 0;
+  - last sample response index is 15.
+
+Required Efinity validation:
+
+- Rebuild and rerun final STA.
+- Check whether `openlogicbit_resp_req_sys -> stream_frame_q[*].CE` remains.
+- Record new WNS, new maximum analyzed `system_clk` frequency, and the new critical path.
+- Timing closure requires system-clock setup slack >= 0.000 ns; preferred margin is at least +0.200 ns.
+
+Efinity validation result:
+
+- User rebuilt in Efinity after this fix and reported:
+  - maximum analyzed `system_clk` frequency: 97.742 MHz
+  - analyzed period: 10.231 ns
+  - worst setup slack: -0.231 ns
+  - worst hold slack: +0.119 ns
+- The previous `openlogicbit_resp_req_sys -> stream_frame_q[*].CE` path was no longer in the top reported paths.
+- Overall timing regressed in that placement, so this change should be compared against the original same-cycle stream drain/refill implementation after the next page-count fix.
+
+## Issue: Activity-State Command Branches Feed Page 0 Sample Count Clear
+
+Observed:
+
+- Efinity STA reported the new worst path:
+  - start: `u_openlogicbit/readout_active_q~FF`
+  - end: `u_openlogicbit/page0_sample_count_q[2]~FF`
+  - worst setup slack: -0.231 ns
+  - logic levels: 6
+- Related paths began at `capture_active_q` and `packed_readout_active_q` and ended at other `page0_sample_count_q` bits.
+- The report showed a shared high-fanout net:
+  - `n6149`: about 305 pins
+  - `n6387`: about 33 pins
+
+RTL source:
+
+- The page 0 count register is assigned from several branches in the main app sequential block:
+
+```verilog
+reset_app_state();
+page0_sample_count_q <= 32'd0;
+
+if (capture_write_valid_w && continuous_mode_q && !write_page_q)
+    page0_sample_count_q <= page0_sample_count_q + 32'd1;
+
+if (page_write_offset_q == {PAGE_DEPTH_W{1'b1}} && write_page_q)
+    page0_sample_count_q <= 32'd0;
+
+if (cmd_w == CMD_STOP && !write_page_q)
+    page0_sample_count_q <= {{(32-PAGE_DEPTH_W){1'b0}}, page_write_offset_q};
+```
+
+- The failing command-side path came from successful `CMD_ARM` and `CMD_CONT_START`.
+- Before the fix, those command branches used activity-state registers to choose between an error response and a successful branch that called `reset_app_state()`, which clears `page0_sample_count_q`.
+
+Original structure:
+
+```verilog
+CMD_ARM:
+begin
+    if (capture_active_q)
+        queue_control_response({RESP_ERROR, CMD_ARM, 24'b0, ERR_BUSY});
+    else
+    begin
+        reset_app_state();
+        capture_active_q <= 1'b1;
+        queue_control_response({RESP_ACK, CMD_ARM, target_32_w});
+    end
+end
+
+CMD_CONT_START:
+begin
+    if (capture_active_q || readout_active_q || packed_readout_active_q)
+        queue_control_response({RESP_ERROR, CMD_CONT_START, 24'b0, ERR_BUSY});
+    else
+    begin
+        reset_app_state();
+        continuous_mode_q <= 1'b1;
+        capture_active_q  <= 1'b1;
+        page0_sample_count_q <= 32'd0;
+        queue_control_response({RESP_ACK, CMD_CONT_START, page_depth_w});
+    end
+end
+```
+
+- This let `readout_active_q`, `capture_active_q`, and `packed_readout_active_q` feed the priority mux selecting the next value of `page0_sample_count_q`.
+- The same command accept/busy decision also fed many other destination registers, which matches the high fanout reported by STA.
+
+Fix:
+
+- Added two command states:
+
+```verilog
+localparam CMD_ARM_START = 4'd10;
+localparam CMD_CONT_RUN  = 4'd11;
+```
+
+- `CMD_ARM` and `CMD_CONT_START` now use the activity-state bits only to choose busy error versus the next command state.
+- The actual `reset_app_state()` call and `page0_sample_count_q` clear happen one internal command-FSM cycle later under `cmd_state_q`, not directly under the activity-state condition.
+
+Expected timing impact:
+
+- Removes `readout_active_q/capture_active_q/packed_readout_active_q` from the direct data-select cone feeding `page0_sample_count_q`.
+- Replaces a wide command-side reset mux input with a registered command state decision.
+- Should reduce the shared high-fanout condition feeding the page-count destination mux.
+
+Functional impact:
+
+- Successful `CMD_ARM` and `CMD_CONT_START` responses are delayed by one internal `system_clk` command-FSM cycle.
+- Busy-error behavior remains same-cycle.
+- Capture start and continuous start are delayed by the same one internal cycle as the ACK.
+- No packet format changes.
+- No change to capture sample ordering, page switching, legacy readout, or packed page-readout format.
+- Stream throughput is unchanged by this page-count fix. The separate stream-ready bubble from the previous entry remains present in this version.
+
+Verification:
+
+- Preserved passing tests:
+
+```text
+PASS sent=20 samples=16
+PASS legacy_samples=2
+PASS status_response
+PASS rx_sent=20 rx_samples=16
+PASS capture_boundaries
+PASS stall_counters
+```
+
+Required Efinity validation:
+
+- Rebuild and rerun final STA.
+- Check whether `readout_active_q/capture_active_q/packed_readout_active_q -> page0_sample_count_q` remains.
+- Check whether the old `openlogicbit_resp_req_sys -> stream_frame_q[*].CE` path returns.
+- Compare this version against a build that restores same-cycle `stream_ready_w = !stream_valid_q || stream_drain_w` while keeping the page-count command staging.
+- Record new WNS, new maximum analyzed `system_clk` frequency, and the new critical path.
+- Timing closure requires system-clock setup slack >= 0.000 ns; preferred margin is at least +0.200 ns.
+
+Efinity validation result:
+
+- User rebuilt in Efinity after this fix and reported:
+  - worst setup slack: +0.256 ns
+- This meets the 100 MHz `system_clk` setup target with positive margin.
+- Hold timing was already passing in the prior report and should still be checked in the archived final STA.
+
 ## Open Issues
 
-- Full 100 MHz timing closure should be rerun after the immediate-only modularization and top-level clock move.
+- Archive the final Efinity timing report for the +0.256 ns setup-slack build.
 - Continuous mode is lossy under slow host readout unless buffering/readout bandwidth is improved.
 - Legacy read command path still needs protocol review if required.
 - External asynchronous bus coherency requires more than simple double-flop synchronization.
