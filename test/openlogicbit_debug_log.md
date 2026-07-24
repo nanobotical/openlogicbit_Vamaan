@@ -1655,6 +1655,233 @@ Efinity validation result:
 - User rebuilt in Efinity after this fix and reported worst setup slack improved to -0.329 ns.
 - Timing is not fully closed yet, but this confirms the status-response staging and RAM output-register staging improved the current bottleneck.
 
+## Issue: Capture Completion Arithmetic Feeds Readout Initialization
+
+Observed:
+
+- After the status-response and RAM-output staging fixes, Efinity STA improved to:
+  - maximum analyzed `system_clk` frequency: 96.815 MHz
+  - worst setup slack: -0.329 ns
+  - worst hold slack: +0.086 ns
+- The previous `cmd_q[36:39] -> ctrl_frame_q[10]` and Sample RAM RDATA -> `memory_read_sample_w[*]` paths were no longer in the top reported paths.
+- New worst path:
+  - start: `u_openlogicbit/capture_count_q[2]~FF`
+  - end: `u_openlogicbit/read_index_q[19]~FF`
+  - slack: -0.329 ns
+  - logic levels: 8
+- Other top paths started from `capture_count_q` bits and ended at `read_index_q[*]` or `read_remaining_q[*]`.
+
+RTL source:
+
+- The non-continuous capture completion branch used `capture_count_q + 1` both as a stop condition and as readout initialization data:
+
+```verilog
+if (capture_count_q + {{SAMPLE_DEPTH_W{1'b0}}, 1'b1} >= target_count_w)
+begin
+    capture_active_q <= 1'b0;
+    capture_done_q   <= 1'b1;
+    read_ptr_q       <= {SAMPLE_DEPTH_W{1'b0}};
+    read_index_q     <= 32'd0;
+    read_remaining_q <= capture_count_q + {{SAMPLE_DEPTH_W{1'b0}}, 1'b1};
+end
+```
+
+- `capture_count_q` is `SAMPLE_DEPTH_W+1` bits and unsigned.
+- The constant was explicitly sized to `SAMPLE_DEPTH_W+1`.
+- `target_count_w` is also `SAMPLE_DEPTH_W+1` bits and unsigned.
+- The same adder/comparator result controlled a branch that assigned both `read_index_q` and `read_remaining_q`, explaining why the STA report showed shared logic before branching to those destinations.
+
+Fix:
+
+- Added a registered terminal capture threshold:
+  - `target_last_q`
+  - `requested_value_last_w`
+- The threshold is computed when the target sample count is configured, not in the live sample path.
+- Replaced the live `capture_count_q + 1 >= target_count_w` test with:
+
+```verilog
+if (capture_count_q == target_last_q)
+```
+
+- Replaced `read_remaining_q <= capture_count_q + 1` with:
+
+```verilog
+read_remaining_q <= target_count_w;
+```
+
+- Removed the capture-completion assignments to `read_ptr_q` and `read_index_q`; they are already reset by `reset_app_state()` when capture is armed.
+
+Expected timing impact:
+
+- Removes the live `capture_count_q + 1` adder from the capture-completion condition.
+- Removes the `capture_count_q` data path into `read_remaining_q`.
+- Removes the capture-completion mux/control path into `read_index_q`.
+- The remaining live condition is an equality compare against a precomputed registered terminal count.
+
+Functional impact:
+
+- No command or packet format changes.
+- No added FSM state or readout latency.
+- Immediate capture still captures exactly the requested number of samples.
+- `CMD_SET_COUNT` value 0 still clamps to full depth.
+- Full-depth capture still wraps the write pointer naturally.
+
+Verification:
+
+- Preserved passing tests:
+
+```text
+PASS sent=20 samples=16
+PASS legacy_samples=2
+PASS status_response
+PASS rx_sent=20 rx_samples=16
+```
+
+- Added boundary coverage:
+
+```text
+PASS capture_boundaries
+```
+
+- The boundary test checks:
+  - reset state has `capture_count_q = 0`, `read_remaining_q = 0`, and `read_index_q = 0`;
+  - requested count 1;
+  - requested count at maximum capture depth;
+  - requested count 0 clamped to maximum capture depth;
+  - correct `read_remaining_q` load;
+  - correct `read_index_q` initialization and final value;
+  - write pointer wrap at maximum depth;
+  - first-to-final sample sequencing without off-by-one errors.
+
+Required Efinity validation:
+
+- Rebuild and rerun final STA.
+- Check whether `capture_count_q -> read_index_q/read_remaining_q` remains.
+- Record new WNS, new maximum analyzed `system_clk` frequency, and the new critical startpoint/endpoint.
+- Do not declare 100 MHz closure until system-clock setup slack is at least 0.000 ns, preferably with about +0.300 ns margin.
+
+Efinity validation result:
+
+- User rebuilt in Efinity after this fix and reported worst setup slack of -0.774 ns.
+- This did not improve timing versus the prior -0.329 ns result, so this patch is functionally valid but not the preferred timing direction unless a later change benefits from the simplified capture-completion structure.
+
+## Issue: Stall Counter Maximum Update Becomes Critical
+
+Observed:
+
+- After the capture-completion arithmetic change, Efinity STA reported:
+  - maximum analyzed `system_clk` frequency: 92.816 MHz
+  - worst setup slack: -0.774 ns
+  - worst hold slack: +0.086 ns
+- The previous `capture_count_q -> read_index_q/read_remaining_q` path was no longer among the top reported paths.
+- New top paths all started at `current_stall_samples_q[1]` and ended at different bits of `max_stall_samples_q`.
+- Worst path:
+  - start: `u_openlogicbit/current_stall_samples_q[1]~FF`
+  - end: `u_openlogicbit/max_stall_samples_q[25]~FF`
+  - logic levels: 8
+
+RTL source:
+
+- The continuous-stall accounting branch incremented the current counter and used the same next value in a same-cycle wide comparison and max-counter assignment:
+
+```verilog
+dropped_sample_count_q  <= dropped_sample_count_q + 32'd1;
+current_stall_samples_q <= current_stall_next_w;
+if (current_stall_next_w > max_stall_samples_q)
+    max_stall_samples_q <= current_stall_next_w;
+```
+
+- `current_stall_samples_q` and `max_stall_samples_q` are 32-bit unsigned registers.
+- `current_stall_next_w` is:
+
+```verilog
+wire [31:0] current_stall_next_w = current_stall_samples_q + 32'd1;
+```
+
+- The critical path therefore contained:
+  - 32-bit increment;
+  - 32-bit greater-than comparison;
+  - update muxing into many `max_stall_samples_q` destination bits.
+- That explains why one source bit appeared to feed many destination bits and why the shared late net had high fanout.
+
+Fix:
+
+- Added a one-cycle registered maximum-update candidate:
+  - `stall_max_candidate_q`
+  - `stall_max_update_q`
+- During a stall cycle:
+
+```verilog
+stall_max_candidate_q   <= current_stall_next_w;
+stall_max_update_q      <= (current_stall_next_w > max_stall_samples_q);
+```
+
+- On the following cycle:
+
+```verilog
+if (stall_max_update_q)
+    max_stall_samples_q <= stall_max_candidate_q;
+stall_max_update_q <= 1'b0;
+```
+
+Expected timing impact:
+
+- Removes the direct `current_stall_samples_q + compare -> max_stall_samples_q[*]` path.
+- The wide comparator now ends at the single `stall_max_update_q` register instead of all max-counter destination bits.
+- `max_stall_samples_q` loads from a registered candidate with no same-cycle comparison in front of it.
+
+Functional impact:
+
+- `current_stall_samples_q` remains exact each stall sample.
+- `max_stall_samples_q` updates one internal cycle after a new maximum candidate is detected.
+- Reset clears the current, max, candidate, and update flag.
+- Existing abort behavior is preserved: abort stops capture/pause/page-wait state but does not clear stall counters.
+- No packet format or command protocol changes.
+- Overflow remains wrapping 32-bit counter behavior; the max counter can report `0xffffffff`.
+
+Verification:
+
+- Preserved passing tests:
+
+```text
+PASS sent=20 samples=16
+PASS legacy_samples=2
+PASS status_response
+PASS rx_sent=20 rx_samples=16
+PASS capture_boundaries
+```
+
+- Added stall-counter coverage:
+
+```text
+PASS stall_counters
+```
+
+- The stall-counter test checks:
+  - stall length 0;
+  - stall length at least 1;
+  - multiple separate stall runs;
+  - a new maximum stall run;
+  - a shorter stall run after a previous maximum;
+  - 32-bit wrap/overflow near `0xffffffff`;
+  - reset during a stall;
+  - abort during a stall preserves existing counter-retention behavior while stopping the active stall.
+
+Required Efinity validation:
+
+- Rebuild and rerun final STA.
+- Check whether `current_stall_samples_q -> max_stall_samples_q` remains.
+- Record new WNS, new maximum analyzed `system_clk` frequency, and the new critical path.
+- Do not declare 100 MHz closure until system-clock setup slack is at least 0.000 ns.
+
+Efinity validation result:
+
+- User rebuilt in Efinity after this fix and reported:
+  - maximum analyzed `system_clk` frequency: 99.850 MHz
+  - worst setup slack: -0.015 ns
+  - worst hold slack: +0.214 ns
+- Timing is still not formally closed, but the design is within 15 ps of the 100 MHz target.
+
 ## Open Issues
 
 - Full 100 MHz timing closure should be rerun after the immediate-only modularization and top-level clock move.

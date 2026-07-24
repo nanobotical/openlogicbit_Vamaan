@@ -90,6 +90,7 @@ reg [31:0] div_count_q;
 reg sample_every_clock_q;
 reg sample_tick_q;
 reg [SAMPLE_DEPTH_W:0] requested_target_q;
+reg [SAMPLE_DEPTH_W:0] target_last_q;
 reg [SAMPLE_DEPTH_W:0] capture_count_q;
 reg [SAMPLE_DEPTH_W:0] read_remaining_q;
 reg [SAMPLE_DEPTH_W:0] readout_remaining_q;
@@ -124,6 +125,8 @@ reg [31:0] dropped_page_count_q;
 reg [31:0] dropped_sample_count_q;
 reg [31:0] current_stall_samples_q;
 reg [31:0] max_stall_samples_q;
+reg [31:0] stall_max_candidate_q;
+reg        stall_max_update_q;
 
 reg continuous_mode_q;
 reg capture_paused_q;
@@ -166,6 +169,8 @@ wire [31:0] depth_w   = SAMPLE_DEPTH[31:0];
 wire [SAMPLE_DEPTH_W:0] requested_value_target_w =
     (value_w == 32'd0 || value_w > depth_w) ? SAMPLE_DEPTH[SAMPLE_DEPTH_W:0] :
                                                value_w[SAMPLE_DEPTH_W:0];
+wire [SAMPLE_DEPTH_W:0] requested_value_last_w =
+    requested_value_target_w - {{SAMPLE_DEPTH_W{1'b0}}, 1'b1};
 wire [SAMPLE_DEPTH_W:0] target_count_w = requested_target_q;
 wire [31:0] target_32_w = {{(32-SAMPLE_DEPTH_W-1){1'b0}}, requested_target_q};
 wire [31:0] current_stall_next_w = current_stall_samples_q + 32'd1;
@@ -267,6 +272,8 @@ begin
     dropped_sample_count_q <= 32'd0;
     current_stall_samples_q <= 32'd0;
     max_stall_samples_q    <= 32'd0;
+    stall_max_candidate_q   <= 32'd0;
+    stall_max_update_q      <= 1'b0;
     continuous_mode_q      <= 1'b0;
     capture_paused_q       <= 1'b0;
     page_wait_q            <= 1'b0;
@@ -337,6 +344,7 @@ begin
         sample_every_clock_q <= 1'b1;
         sample_tick_q       <= 1'b0;
         requested_target_q  <= SAMPLE_DEPTH[SAMPLE_DEPTH_W:0];
+        target_last_q       <= SAMPLE_DEPTH[SAMPLE_DEPTH_W:0] - {{SAMPLE_DEPTH_W{1'b0}}, 1'b1};
         command_count_q     <= 32'd0;
         ctrl_sent_count_q   <= 32'd0;
         sample_sent_count_q <= 32'd0;
@@ -351,6 +359,9 @@ begin
         ram_write_req_q <= 1'b0;
         ram_read_req_q  <= 1'b0;
         sample_stage_q <= sample_i;
+        if (stall_max_update_q)
+            max_stall_samples_q <= stall_max_candidate_q;
+        stall_max_update_q <= 1'b0;
 
         if ((ctrl_valid_q || stream_valid_q) && wr_fifo_full)
             output_stall_count_q <= output_stall_count_q + 32'd1;
@@ -499,8 +510,8 @@ begin
                     begin
                         dropped_sample_count_q  <= dropped_sample_count_q + 32'd1;
                         current_stall_samples_q <= current_stall_next_w;
-                        if (current_stall_next_w > max_stall_samples_q)
-                            max_stall_samples_q <= current_stall_next_w;
+                        stall_max_candidate_q   <= current_stall_next_w;
+                        stall_max_update_q      <= (current_stall_next_w > max_stall_samples_q);
                     end
                 end
                 else
@@ -508,13 +519,11 @@ begin
                     write_ptr_q             <= write_ptr_q + {{(SAMPLE_DEPTH_W-1){1'b0}}, 1'b1};
                     capture_count_q         <= capture_count_q + {{SAMPLE_DEPTH_W{1'b0}}, 1'b1};
 
-                    if (capture_count_q + {{SAMPLE_DEPTH_W{1'b0}}, 1'b1} >= target_count_w)
+                    if (capture_count_q == target_last_q)
                     begin
                         capture_active_q <= 1'b0;
                         capture_done_q   <= 1'b1;
-                        read_ptr_q       <= {SAMPLE_DEPTH_W{1'b0}};
-                        read_index_q     <= 32'd0;
-                        read_remaining_q <= capture_count_q + {{SAMPLE_DEPTH_W{1'b0}}, 1'b1};
+                        read_remaining_q <= target_count_w;
                     end
                 end
             end
@@ -593,6 +602,7 @@ begin
                 CMD_SET_COUNT:
                 begin
                     requested_target_q <= requested_value_target_w;
+                    target_last_q      <= requested_value_last_w;
                     queue_control_response({RESP_ACK, CMD_SET_COUNT, value_w});
                 end
 
