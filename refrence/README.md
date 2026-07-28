@@ -23,6 +23,7 @@ Use these notes when creating a new app, such as a different logic analyzer core
 9. [09_verification_plan.md](09_verification_plan.md)
 10. [10_bringup_debugging.md](10_bringup_debugging.md)
 11. [11_new_app_checklist.md](11_new_app_checklist.md)
+12. [12_sigrok_integration.md](12_sigrok_integration.md)
 
 ## What Is Fixed
 
@@ -64,4 +65,3 @@ tools/rah_olb_capture.py
 tools/verify_counter_vcd.py
 tools/test_sampling_rate.py
 ```
-

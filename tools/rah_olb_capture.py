@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Capture Vaaman OpenLogicBit RAH samples and write a PulseView-readable VCD."""
+"""Capture Vaaman OpenLogicBit RAH samples and write VCD or sigrok .sr."""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ import contextlib
 import signal
 import sys
 import time
+import zipfile
 from pathlib import Path
 
 
@@ -21,6 +22,7 @@ DEFAULT_RAH_READ_CHUNK_BYTES = 768
 MAX_SAFE_BULK_PACKETS = 256
 DEFAULT_BULK_PACKETS = MAX_SAFE_BULK_PACKETS
 CLOCK_SELECT_MHZ = (25, 50, 100)
+OUTPUT_FORMATS = ("auto", "vcd", "sr")
 
 CMD_INFO = 0x01
 CMD_SET_DIV = 0x10
@@ -188,6 +190,14 @@ def derive_timing(fpga_clock: float, sample_rate: float) -> tuple[int, float]:
     divider = max(0, round(fpga_clock / sample_rate) - 1)
     actual_rate = fpga_clock / (divider + 1)
     return divider, actual_rate
+
+
+def resolve_output_format(path: Path, requested: str) -> str:
+    if requested != "auto":
+        return requested
+    if path.suffix.lower() == ".sr":
+        return "sr"
+    return "vcd"
 
 
 def decode_sample_packet(response: bytes, expected_index: int) -> int:
@@ -628,6 +638,76 @@ def write_vcd(path: Path, samples: list[int], channels: int, sample_rate: float)
         writer.close()
 
 
+def sigrok_unitsize(channels: int) -> int:
+    return max(1, (channels + 7) // 8)
+
+
+def sigrok_sample_bytes(sample: int, channels: int) -> bytes:
+    unitsize = sigrok_unitsize(channels)
+    encoded = 0
+    for channel in range(channels):
+        if sample & (1 << channel):
+            encoded |= 1 << ((unitsize * 8) - 1 - channel)
+    return encoded.to_bytes(unitsize, "big")
+
+
+def sigrok_metadata(channels: int, sample_rate: float) -> str:
+    lines = [
+        "[global]",
+        "sigrok version=0.5.2",
+        "",
+        "[device 1]",
+        "driver=openlogicbit-rah",
+        "capturefile=logic-1",
+        f"unitsize={sigrok_unitsize(channels)}",
+        f"total probes={channels}",
+        "total analog=0",
+        f"samplerate={round(sample_rate)}",
+    ]
+    lines.extend(f"probe{channel + 1}=ch{channel}" for channel in range(channels))
+    return "\n".join(lines) + "\n"
+
+
+class SigrokStreamWriter:
+    def __init__(self, path: Path, channels: int, sample_rate: float) -> None:
+        self._channels = channels
+        self._zip = zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED)
+        self._zip.writestr("version", "2\n")
+        self._zip.writestr("metadata", sigrok_metadata(channels, sample_rate))
+        self._logic = self._zip.open("logic-1", "w")
+
+    def write_samples(self, samples: list[int]) -> None:
+        data = bytearray()
+        for sample in samples:
+            data.extend(sigrok_sample_bytes(sample, self._channels))
+        self._logic.write(data)
+
+    def flush(self) -> None:
+        flush = getattr(self._logic, "flush", None)
+        if flush is not None:
+            flush()
+
+    def close(self) -> None:
+        self._logic.close()
+        self._zip.close()
+
+
+def write_sigrok_session(path: Path, samples: list[int], channels: int, sample_rate: float) -> None:
+    writer = SigrokStreamWriter(path, channels, sample_rate)
+    try:
+        writer.write_samples(samples)
+    finally:
+        writer.close()
+
+
+def create_sample_writer(path: Path, channels: int, sample_rate: float, output_format: str):
+    if output_format == "sr":
+        return SigrokStreamWriter(path, channels, sample_rate)
+    if output_format == "vcd":
+        return VcdStreamWriter(path, channels, sample_rate)
+    raise ValueError(f"unsupported output format {output_format!r}")
+
+
 def run_continuous_capture(
     rah: RahClient,
     app_id: int,
@@ -640,6 +720,7 @@ def run_continuous_capture(
     poll_interval_s: float,
     stop_on_drop: bool,
     flush_pages: int,
+    output_format: str,
     verbose: bool,
 ) -> None:
     start = transact(
@@ -658,7 +739,7 @@ def run_continuous_capture(
         flush=True,
     )
 
-    writer = VcdStreamWriter(output, channels, actual_rate)
+    writer = create_sample_writer(output, channels, actual_rate, output_format)
     pages = 0
     samples_written = 0
     last_reported_dropped_pages = 0
@@ -749,6 +830,12 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("-a", "--app-id", type=int, default=APP_ID)
     parser.add_argument("-o", "--output", type=Path, default=Path("capture.vcd"))
+    parser.add_argument(
+        "--output-format",
+        choices=OUTPUT_FORMATS,
+        default="auto",
+        help="capture file format; auto uses .sr for sigrok sessions and VCD otherwise",
+    )
     parser.add_argument("-n", "--samples", type=int, default=0, help="0 means maximum FPGA depth")
     parser.add_argument("--fpga-clock", type=float, default=100_000_000.0)
     parser.add_argument(
@@ -935,6 +1022,7 @@ def main() -> int:
         raise SystemExit("--continuous-flush-pages must be non-negative")
     if args.startup_delay < 0:
         raise SystemExit("--startup-delay must be non-negative")
+    output_format = resolve_output_format(args.output, args.output_format)
 
     if args.dry_run:
         print(f"fpga_clock_hz={fpga_clock:.0f}")
@@ -1085,6 +1173,7 @@ def main() -> int:
             args.continuous_poll_interval,
             args.stop_on_drop,
             args.continuous_flush_pages,
+            output_format,
             args.verbose,
         )
         print(args.output)
@@ -1180,7 +1269,10 @@ def main() -> int:
                 flush=True,
             )
             samples = read_samples(rah, args.app_id, captured, args.rah_timeout, args.verbose)
-    write_vcd(args.output, samples, channels, actual_rate)
+    if output_format == "sr":
+        write_sigrok_session(args.output, samples, channels, actual_rate)
+    else:
+        write_vcd(args.output, samples, channels, actual_rate)
     print(args.output)
     return 0
 

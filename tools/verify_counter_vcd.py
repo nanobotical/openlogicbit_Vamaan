@@ -78,6 +78,19 @@ def parse_timescale(line: str) -> float:
     return value * factors.get(unit, 1.0)
 
 
+def parse_channel_name(name: str) -> int | None:
+    if name.startswith("ch") and name[2:].isdigit():
+        channel = int(name[2:])
+    elif name.startswith("D") and name[1:].isdigit():
+        channel = int(name[1:])
+    else:
+        return None
+
+    if 0 <= channel < 8:
+        return channel
+    return None
+
+
 def parse_vcd(path: Path) -> tuple[list[int], list[float]]:
     id_to_channel: dict[str, int] = {}
     bus_id: str | None = None
@@ -87,6 +100,23 @@ def parse_vcd(path: Path) -> tuple[list[int], list[float]]:
     have_value = False
     samples: list[int] = []
     timestamps_ns: list[float] = []
+
+    def process_scalar_change(token: str) -> None:
+        nonlocal current_value, have_value
+
+        if len(token) < 2 or token[0] not in "01xXzZ":
+            return
+
+        ident = token[1:]
+        channel = id_to_channel.get(ident)
+        if channel is None:
+            return
+
+        if token[0] == "1":
+            current_value |= 1 << channel
+        elif token[0] == "0":
+            current_value &= ~(1 << channel)
+        have_value = True
 
     for raw_line in path.read_text(encoding="ascii", errors="replace").splitlines():
         line = raw_line.strip()
@@ -103,10 +133,9 @@ def parse_vcd(path: Path) -> tuple[list[int], list[float]]:
                 width = int(parts[2])
                 ident = parts[3]
                 name = parts[4]
-                if width == 1 and name.startswith("ch") and name[2:].isdigit():
-                    channel = int(name[2:])
-                    if 0 <= channel < 8:
-                        id_to_channel[ident] = channel
+                channel = parse_channel_name(name)
+                if width == 1 and channel is not None:
+                    id_to_channel[ident] = channel
                 elif width == 8 and name in ("logic_i", "sample_i"):
                     bus_id = ident
             continue
@@ -115,21 +144,18 @@ def parse_vcd(path: Path) -> tuple[list[int], list[float]]:
             if have_value:
                 samples.append(current_value & 0xFF)
                 timestamps_ns.append(current_time * timescale_ns)
-            current_time = int((line[1:].split() or ["0"])[0])
+            time_and_changes = line[1:].split()
+            current_time = int((time_and_changes or ["0"])[0])
+            for token in time_and_changes[1:]:
+                process_scalar_change(token)
             continue
 
         if line.startswith("$"):
             continue
 
         if line[0] in "01xXzZ":
-            ident = line[1:]
-            channel = id_to_channel.get(ident)
-            if channel is not None:
-                if line[0] == "1":
-                    current_value |= 1 << channel
-                elif line[0] == "0":
-                    current_value &= ~(1 << channel)
-                have_value = True
+            for token in line.split():
+                process_scalar_change(token)
             continue
 
         if line.startswith("b"):
@@ -147,6 +173,44 @@ def parse_vcd(path: Path) -> tuple[list[int], list[float]]:
     if have_value:
         samples.append(current_value & 0xFF)
         timestamps_ns.append(current_time * timescale_ns)
+
+    return samples, timestamps_ns
+
+
+def reconstruct_uniform_samples(
+    event_samples: list[int],
+    event_timestamps_ns: list[float],
+    sample_rate: float,
+) -> tuple[list[int], list[float]]:
+    if len(event_samples) < 2 or sample_rate <= 0:
+        return event_samples, event_timestamps_ns
+
+    expected_step_ns = 1_000_000_000.0 / sample_rate
+    actual_step_ns = median_step_ns(event_timestamps_ns)
+    if actual_step_ns <= expected_step_ns * 1.5:
+        return event_samples, event_timestamps_ns
+
+    start_ns = event_timestamps_ns[0]
+    stop_ns = event_timestamps_ns[-1]
+    sample_count = int(round((stop_ns - start_ns) / expected_step_ns)) + 1
+    if sample_count <= len(event_samples):
+        return event_samples, event_timestamps_ns
+
+    samples: list[int] = []
+    timestamps_ns: list[float] = []
+    event_index = 0
+    current_value = event_samples[0]
+
+    for sample_index in range(sample_count):
+        timestamp_ns = start_ns + sample_index * expected_step_ns
+        while (
+            event_index + 1 < len(event_timestamps_ns)
+            and event_timestamps_ns[event_index + 1] <= timestamp_ns + expected_step_ns * 1e-6
+        ):
+            event_index += 1
+            current_value = event_samples[event_index]
+        samples.append(current_value)
+        timestamps_ns.append(timestamp_ns)
 
     return samples, timestamps_ns
 
@@ -608,6 +672,11 @@ def main() -> int:
     args = parser.parse_args()
 
     samples, timestamps_ns = parse_vcd(args.vcd)
+    samples, timestamps_ns = reconstruct_uniform_samples(
+        samples,
+        timestamps_ns,
+        args.sample_rate,
+    )
     if len(samples) < 2:
         raise SystemExit("not enough VCD samples found")
     if args.tolerance < 0:

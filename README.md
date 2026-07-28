@@ -122,6 +122,45 @@ sudo python3 tools/rah_olb_capture.py \
 
 Open the resulting VCD in GTKWave or PulseView.
 
+## Sigrok / PulseView Output
+
+The capture tool can also write a native sigrok session archive. Use a `.sr`
+output path, or pass `--output-format sr` explicitly:
+
+```sh
+sudo python3 tools/rah_olb_capture.py \
+  --rah-timeout 10 \
+  --clock-select 100 \
+  --sample-rate 100000000 \
+  --samples 65536 \
+  --trigger-mode immediate \
+  --read-mode bulk \
+  --max-read-bytes 768 \
+  -o /tmp/olb_immediate_100m.sr
+```
+
+Open `/tmp/olb_immediate_100m.sr` directly in PulseView or with sigrok tools.
+The exported probes are named `ch0` through `ch7`.
+
+Existing VCD captures can be converted without recapturing:
+
+```sh
+python3 tools/olb_vcd_to_sigrok.py \
+  /tmp/olb_immediate_100m.vcd \
+  --sample-rate 100000000 \
+  -o /tmp/olb_immediate_100m.sr
+```
+
+For direct PulseView hardware-device integration, use the libsigrok driver
+package in:
+
+```text
+tools/libsigrok-openlogicbit-rah/
+```
+
+That driver presents the RAH app as `OpenLogicBit RAH`, streams FPGA continuous
+capture pages, and performs CPU-side pre/post trigger windowing for PulseView.
+
 ## Triggered Capture
 
 Triggered one-shot capture stores pre-trigger history in a circular buffer,
